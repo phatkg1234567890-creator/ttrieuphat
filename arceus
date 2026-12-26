@@ -12,7 +12,7 @@ local LocalPlayer = Players.LocalPlayer
 
 -- ===================== CẤU HÌNH =====================
 local CONFIG = {
-	BossMode = "SEAKING",             -- "SEAKING" hoặc "HYDRA"
+	BossMode = "SEAKING",             -- "SEAKING", "HYDRA" hoặc "BOTH"
 	AutoStart = false,
 	AutoEnterGame = true,             -- Tự động bấm Play khi load xong DataLoaded
 	AutoAttackBoss = true,            -- Tự động chọn vũ khí theo stats, đánh boss & sài chiêu
@@ -25,7 +25,7 @@ local CONFIG = {
 	PreferNewestInWindow = false,     -- Ưu tiên SV mới nhất trong mốc
 	RegionFilter = "ALL",             -- ALL, Singapore, US, Japan, Germany...
 	ScanInterval = 0.5,               -- Chu kỳ quét lại (giây, không đợi 4s)
-	BlacklistResetSec = 60,           -- Tự xóa SV blacklist (15s)
+	BlacklistResetSec = 15,           -- Tự xóa SV blacklist (15s)
 	WebhookEnabled = false,           -- Gửi thông báo Discord khi rơi vật phẩm
 	WebhookUrl = "",                  -- Dán link Discord Webhook vào đây hoặc trên UI
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
@@ -207,7 +207,7 @@ local function loadSettings()
 			return HttpService:JSONDecode(raw)
 		end)
 		if decOk and typeof(data) == "table" then
-			if data.BossMode == "SEAKING" or data.BossMode == "HYDRA" then
+			if data.BossMode == "SEAKING" or data.BossMode == "HYDRA" or data.BossMode == "BOTH" then
 				CONFIG.BossMode = data.BossMode
 			end
 			if typeof(data.AutoStart) == "boolean" then CONFIG.AutoStart = data.AutoStart end
@@ -288,7 +288,21 @@ local function pushLog(msg)
 end
 
 local function getActiveBossDisplayName()
-	return CONFIG.BossMode == "HYDRA" and "Hydra" or "Sea King"
+	if CONFIG.BossMode == "HYDRA" then
+		return "Hydra"
+	elseif CONFIG.BossMode == "BOTH" then
+		return "SK & Hydra"
+	end
+	return "Sea King"
+end
+
+local function doesPoseMatchMode(mode, isHydraPose)
+	if mode == "BOTH" then
+		return true
+	elseif mode == "HYDRA" then
+		return isHydraPose == true
+	end
+	return not isHydraPose
 end
 
 local function getHttpRequestFunc()
@@ -446,7 +460,19 @@ local function notifyBossDefeated(bossName)
 end
 
 local function getActiveWindows()
-	return CONFIG.BossMode == "HYDRA" and HYDRA_WINDOWS or SK_WINDOWS
+	if CONFIG.BossMode == "HYDRA" then
+		return HYDRA_WINDOWS
+	elseif CONFIG.BossMode == "BOTH" then
+		local combined = {}
+		for _, w in ipairs(SK_WINDOWS) do
+			table.insert(combined, w)
+		end
+		for _, w in ipairs(HYDRA_WINDOWS) do
+			table.insert(combined, w)
+		end
+		return combined
+	end
+	return SK_WINDOWS
 end
 
 local function parsePoseSeconds(text)
@@ -618,6 +644,8 @@ local function isBossSpawnedHere(mode)
 					local matched = false
 					if mode == "HYDRA" then
 						matched = HYDRA_NAMES[childName] or (string.find(lower, "hydra", 1, true) ~= nil)
+					elseif mode == "BOTH" then
+						matched = HYDRA_NAMES[childName] or SEAKING_NAMES[childName] or (string.find(lower, "hydra", 1, true) ~= nil) or (string.find(lower, "seaking", 1, true) ~= nil)
 					else
 						matched = SEAKING_NAMES[childName] or (string.find(lower, "seaking", 1, true) ~= nil and not string.find(lower, "hydra", 1, true))
 					end
@@ -954,9 +982,10 @@ local function makeTabBtn(xScale, wScale, text)
 	return b
 end
 
-local TabSKBtn = makeTabBtn(0.00, 0.34, "[x] SEA KING")
-local TabHydraBtn = makeTabBtn(0.34, 0.33, "HYDRA")
-local TabWindowsBtn = makeTabBtn(0.67, 0.33, "MỐC (16/16)")
+local TabSKBtn = makeTabBtn(0.00, 0.25, "[x] SK")
+local TabHydraBtn = makeTabBtn(0.25, 0.23, "HYDRA")
+local TabBothBtn = makeTabBtn(0.48, 0.26, "SK+HYDRA")
+local TabWindowsBtn = makeTabBtn(0.74, 0.26, "MỐC (16/16)")
 
 -- Panels container
 local MainPanel = Instance.new("Frame")
@@ -1307,14 +1336,18 @@ end)
 local showWindowsPage = false
 
 local function syncAllControls()
+	local isSKMode = (CONFIG.BossMode == "SEAKING")
 	local isHydraMode = (CONFIG.BossMode == "HYDRA")
-	local bossUpper = isHydraMode and "HYDRA" or "SEA KING"
+	local isBothMode = (CONFIG.BossMode == "BOTH")
+	local bossUpper = isBothMode and "SK & HYDRA" or (isHydraMode and "HYDRA" or "SEA KING")
 
-	TabSKBtn.Text = (not isHydraMode and not showWindowsPage) and "[x] SEA KING" or "SEA KING"
+	TabSKBtn.Text = (isSKMode and not showWindowsPage) and "[x] SK" or "SK"
 	TabHydraBtn.Text = (isHydraMode and not showWindowsPage) and "[x] HYDRA" or "HYDRA"
+	TabBothBtn.Text = (isBothMode and not showWindowsPage) and "[x] SK+HD" or "SK+HYDRA"
 
-	TabSKBtn.BackgroundColor3 = (not isHydraMode and not showWindowsPage) and Color3.fromRGB(32, 114, 178) or Color3.fromRGB(38, 42, 54)
+	TabSKBtn.BackgroundColor3 = (isSKMode and not showWindowsPage) and Color3.fromRGB(32, 114, 178) or Color3.fromRGB(38, 42, 54)
 	TabHydraBtn.BackgroundColor3 = (isHydraMode and not showWindowsPage) and Color3.fromRGB(32, 114, 178) or Color3.fromRGB(38, 42, 54)
+	TabBothBtn.BackgroundColor3 = (isBothMode and not showWindowsPage) and Color3.fromRGB(32, 114, 178) or Color3.fromRGB(38, 42, 54)
 	TabWindowsBtn.BackgroundColor3 = showWindowsPage and Color3.fromRGB(32, 114, 178) or Color3.fromRGB(38, 42, 54)
 
 	MainPanel.Visible = not showWindowsPage
@@ -1373,7 +1406,7 @@ local function updateInfoBox()
 	end
 	local bossText = bossAlive and ("ĐANG CÓ (" .. tostring(bossName) .. ")") or "CHƯA CÓ"
 	local poseText, poseSec, isHydraPose = getPoseSeaInfo()
-	local poseMatchesMode = (CONFIG.BossMode == "HYDRA" and isHydraPose) or (CONFIG.BossMode == "SEAKING" and not isHydraPose)
+	local poseMatchesMode = doesPoseMatchMode(CONFIG.BossMode, isHydraPose)
 	if poseMatchesMode and poseSec then
 		if poseSec > 60 then
 			if lastPoseMatched and lastPoseSec and lastPoseSec <= 15 and not bossAlive and not bossDiedAt and not chestLootDone and not hadChestInServer and not poseWaitTriggeredForCycle then
@@ -1437,6 +1470,14 @@ end)
 
 TabHydraBtn.MouseButton1Click:Connect(function()
 	CONFIG.BossMode = "HYDRA"
+	showWindowsPage = false
+	rebuildWindowsGrid()
+	syncAllControls()
+	updateInfoBox()
+end)
+
+TabBothBtn.MouseButton1Click:Connect(function()
+	CONFIG.BossMode = "BOTH"
 	showWindowsPage = false
 	rebuildWindowsGrid()
 	syncAllControls()
@@ -1806,7 +1847,7 @@ function checkHoldCondition(mode)
 
 	-- 4. Kiểm tra Pose (bỏ qua nếu vừa nhặt rương xong)
 	local poseText, poseSec, isHydraPose = getPoseSeaInfo()
-	local poseMatchesMode = (mode == "HYDRA" and isHydraPose) or (mode == "SEAKING" and not isHydraPose)
+	local poseMatchesMode = doesPoseMatchMode(mode, isHydraPose)
 	if not chestLootDone and CONFIG.HoldIfBossOrSoon and poseMatchesMode and poseSec and poseSec <= (CONFIG.LeadMinutes * 60) then
 		return true, string.format("Giữ SV! Pose báo %s còn %s", getActiveBossDisplayName(), poseText)
 	end
@@ -1964,7 +2005,7 @@ local function findAndHopInternal()
 	end
 
 	local poseText, poseSec, isHydraPose = getPoseSeaInfo()
-	local poseMatchesMode = (mode == "HYDRA" and isHydraPose) or (mode == "SEAKING" and not isHydraPose)
+	local poseMatchesMode = doesPoseMatchMode(mode, isHydraPose)
 
 	-- Nếu mới vào server mà Pose chưa kịp load, chờ tối đa 5s để đọc thời gian boss ra
 	if not chestLootDone and poseSec == nil and (os.clock() - scriptStartAt) < POSE_INIT_WAIT_SEC then
