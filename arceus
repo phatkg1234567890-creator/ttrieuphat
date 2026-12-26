@@ -25,7 +25,7 @@ local CONFIG = {
 	PreferNewestInWindow = false,     -- Ưu tiên SV mới nhất trong mốc
 	RegionFilter = "ALL",             -- ALL, Singapore, US, Japan, Germany...
 	ScanInterval = 0.5,               -- Chu kỳ quét lại (giây, không đợi 4s)
-	BlacklistResetSec = 60,           -- Tự xóa SV blacklist (60s)
+	BlacklistResetSec = 15,           -- Tự xóa SV blacklist (15s)
 	WebhookEnabled = false,           -- Gửi thông báo Discord khi rơi vật phẩm
 	WebhookUrl = "",                  -- Dán link Discord Webhook vào đây hoặc trên UI
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
@@ -1661,12 +1661,12 @@ local function tryNextServerImmediately(delaySec)
 				pendingTargetServer = srv
 				pendingRetryAttempt = 0
 				isTeleporting = true
-				stats.statusText = string.format("Đổi sang SV khác: %s (%s/%s)...", curWin.label, tostring(srv.PlayerCount or "?"), tostring(srv.MaxPlayers or Players.MaxPlayers))
+				stats.statusText = string.format("Đổi sang SV khác: %s (%s/%s)...", curWin.label, tostring(srv.PlayerCount or "?"), tostring(srv.MaxPlayers or DEFAULT_MAX_PLAYERS))
 				stats.targetText = string.format("%s | %s (%s)", curWin.label, tostring(srv.Name or "SV"), formatMMSS(curUptime))
 				updateInfoBox()
 				pushLog("Đổi ngay sang SV khác: " .. tostring(srv.Name or srv.JobId))
 				local tpOk = pcall(function()
-					TeleportService:TeleportToPlaceInstance(srv.PlaceId or game.PlaceId, srv.JobId, LocalPlayer)
+					TeleportService:TeleportToPlaceInstance(srv.PlaceId or CURRENT_PLACE_ID, srv.JobId, LocalPlayer)
 				end)
 				if not tpOk then
 					isTeleporting = false
@@ -1685,7 +1685,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	ensureThreadIdentity()
 	if player ~= LocalPlayer or isDestroyed then return end
 
-	-- Nếu Roblox đang xử lý teleport trước đó -> chờ 1.5s rồi mới mở khóa isTeleporting, không spam đổi SV
+	-- Nếu Roblox đang xử lý teleport trước đó -> chờ 1.5s rồi mới mở khóa isTeleporting
 	if teleportResult == Enum.TeleportResult.IsTeleporting then
 		stats.statusText = "Roblox đang chuyển SV, chờ 1.5s..."
 		updateInfoBox()
@@ -1695,31 +1695,49 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 		return
 	end
 
-	isTeleporting = false
-
+	-- Nếu SV Full và vẫn còn lượt thử lại -> giữ isTeleporting = true trong lúc chờ 0.5s để vòng lặp hop không chen ngang
 	if teleportResult == Enum.TeleportResult.GameFull and pendingTargetServer and pendingRetryAttempt < CONFIG.RetryFullCount then
 		pendingRetryAttempt = pendingRetryAttempt + 1
+		isTeleporting = true
 		stats.statusText = string.format("Join FULL [Thử %d/%d] (%s)...", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(pendingTargetServer.Name or "SV"))
+		pushLog(string.format("SV Full -> Thử lại lần %d/%d (%s)", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(pendingTargetServer.Name or pendingTargetServer.JobId)))
 		updateInfoBox()
+		local retrySrv = pendingTargetServer
 		task.delay(CONFIG.RetryFullDelay, function()
 			ensureThreadIdentity()
-			if not isDestroyed and isRunning and pendingTargetServer and not isTeleporting then
-				isTeleporting = true
-				pcall(function()
-					TeleportService:TeleportToPlaceInstance(pendingTargetServer.PlaceId or game.PlaceId, pendingTargetServer.JobId, LocalPlayer)
-				end)
+			if isDestroyed or not isRunning or pendingTargetServer ~= retrySrv then
+				isTeleporting = false
+				return
+			end
+			local tpOk, tpErr = pcall(function()
+				TeleportService:TeleportToPlaceInstance(retrySrv.PlaceId or CURRENT_PLACE_ID, retrySrv.JobId, LocalPlayer)
+			end)
+			if not tpOk then
+				isTeleporting = false
+				blacklistedJobs[retrySrv.JobId] = true
+				pendingTargetServer = nil
+				pendingRetryAttempt = 0
+				pushLog("Retry Teleport lỗi: " .. tostring(tpErr))
 			end
 		end)
 		return
 	end
 
+	isTeleporting = false
+	if pendingTargetServer and pendingTargetServer.JobId then
+		blacklistedJobs[pendingTargetServer.JobId] = true
+	end
 	if lastJoiningJobId then
 		blacklistedJobs[lastJoiningJobId] = true
+	end
+	if teleportResult == Enum.TeleportResult.GameFull then
+		pushLog(string.format("SV Full sau %d/%d lần thử -> Đưa vào blacklist!", pendingRetryAttempt, CONFIG.RetryFullCount))
+	else
+		pushLog("TeleportInitFailed: " .. tostring(teleportResult.Name) .. " - " .. tostring(errorMessage) .. " -> Đưa vào blacklist")
 	end
 	pendingTargetServer = nil
 	pendingRetryAttempt = 0
 	stats.statusText = string.format("TP lỗi (%s) -> Đổi SV khác...", tostring(teleportResult.Name))
-	pushLog("TeleportInitFailed: " .. tostring(teleportResult.Name) .. " - " .. tostring(errorMessage) .. " -> Đổi SV khác ngay")
 	updateInfoBox()
 
 	if isRunning then
