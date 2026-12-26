@@ -477,12 +477,17 @@ local function parsePoseSeconds(text)
 	return nil
 end
 
+local CURRENT_JOB_ID = ""
+local CURRENT_PLACE_ID = 0
+local DEFAULT_MAX_PLAYERS = 12
+pcall(function()
+	CURRENT_JOB_ID = game.JobId
+	CURRENT_PLACE_ID = game.PlaceId
+	DEFAULT_MAX_PLAYERS = Players.MaxPlayers
+end)
+
 local function ensureThreadIdentity()
-	if typeof(setthreadidentity) == "function" then
-		pcall(setthreadidentity, 8)
-	elseif syn and typeof(syn.set_thread_identity) == "function" then
-		pcall(syn.set_thread_identity, 8)
-	end
+	-- Giữ nguyên identity mặc định của executor để tránh tụt capability
 end
 
 local function getPoseSeaInfo()
@@ -1843,7 +1848,7 @@ local function readServersFromBrowserUI()
 						if ageSec then
 							table.insert(res, {
 								JobId = jobId,
-								PlaceId = game.PlaceId,
+								PlaceId = CURRENT_PLACE_ID,
 								Name = row.Name,
 								Region = row:GetAttribute("Region") or "Unknown",
 								PlayerCount = pCur,
@@ -1976,12 +1981,12 @@ local function findAndHopInternal()
 
 	for _, srv in ipairs(servers) do
 		if typeof(srv) == "table" and typeof(srv.JobId) == "string" then
-			if srv.JobId == game.JobId and srv.CreatedAt then
+			if srv.JobId == CURRENT_JOB_ID and srv.CreatedAt then
 				currentServerCreatedAt = srv.CreatedAt
 			end
 
 			if not isJobBlocked(srv.JobId) then
-				local maxPlayers = srv.MaxPlayers or Players.MaxPlayers
+				local maxPlayers = srv.MaxPlayers or DEFAULT_MAX_PLAYERS
 				local playerCount = srv.PlayerCount or 0
 				local isFull = playerCount >= maxPlayers
 				local regionOk = (CONFIG.RegionFilter == "ALL") or (srv.Region == CONFIG.RegionFilter)
@@ -2058,7 +2063,7 @@ local function findAndHopInternal()
 	pendingRetryAttempt = 0
 	isTeleporting = true
 
-	stats.statusText = string.format("Đang vào %s (%s/%s)...", finalWin.label, tostring(srv.PlayerCount or "?"), tostring(srv.MaxPlayers or Players.MaxPlayers))
+	stats.statusText = string.format("Đang vào %s (%s/%s)...", finalWin.label, tostring(srv.PlayerCount or "?"), tostring(srv.MaxPlayers or DEFAULT_MAX_PLAYERS))
 	stats.targetText = string.format("%s | %s (%s)", finalWin.label, tostring(srv.Name or "SV"), formatMMSS(finalUptime))
 	updateInfoBox()
 
@@ -2068,13 +2073,13 @@ local function findAndHopInternal()
 		tostring(srv.Name or srv.JobId),
 		tostring(srv.Region or "?"),
 		tostring(srv.PlayerCount or "?"),
-		tostring(srv.MaxPlayers or Players.MaxPlayers),
+		tostring(srv.MaxPlayers or DEFAULT_MAX_PLAYERS),
 		math.floor(target.uptime),
 		tostring(sourceInfo)
 	))
 
 	local tpOk, tpErr = pcall(function()
-		TeleportService:TeleportToPlaceInstance(srv.PlaceId or game.PlaceId, srv.JobId, LocalPlayer)
+		TeleportService:TeleportToPlaceInstance(srv.PlaceId or CURRENT_PLACE_ID, srv.JobId, LocalPlayer)
 	end)
 	if not tpOk then
 		isTeleporting = false
