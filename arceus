@@ -1673,6 +1673,7 @@ end)
 -- ===================== LOGIC HOP SERVER =====================
 local pendingRetryAttempt = 0
 local pendingTargetServer = nil
+local isRetryingFull = false
 local lastCandidatesList = {}
 local lastCandidateIndex = 1
 local findAndHop
@@ -1681,7 +1682,7 @@ local checkHoldCondition
 local function tryNextServerImmediately(delaySec)
 	task.delay(delaySec or 0.1, function()
 		ensureThreadIdentity()
-		if isDestroyed or not isRunning or isTeleporting then
+		if isDestroyed or not isRunning or isTeleporting or isRetryingFull then
 			return
 		end
 		local holdNow, holdReasonNow = checkHoldCondition(CONFIG.BossMode)
@@ -1726,19 +1727,38 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	ensureThreadIdentity()
 	if player ~= LocalPlayer or isDestroyed then return end
 
-	-- Nếu Roblox đang xử lý teleport trước đó -> chờ 1.5s rồi mới mở khóa isTeleporting
-	if teleportResult == Enum.TeleportResult.IsTeleporting then
-		stats.statusText = "Roblox đang chuyển SV, chờ 1.5s..."
-		updateInfoBox()
-		task.delay(1.5, function()
-			isTeleporting = false
-		end)
+	-- Nếu Roblox đang xử lý teleport hoặc Flooded trong lúc đang retry SV Full -> đợi 1.2s rồi thử lại đúng SV đó, không đổi SV khác
+	if teleportResult == Enum.TeleportResult.IsTeleporting or (teleportResult == Enum.TeleportResult.Flooded and pendingTargetServer and pendingRetryAttempt < CONFIG.RetryFullCount) then
+		local retrySrv = pendingTargetServer
+		if retrySrv and isRetryingFull then
+			stats.statusText = string.format("Đang xử lý TP, chờ thử lại %d/%d (%s)...", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(retrySrv.Name or "SV"))
+			updateInfoBox()
+			task.delay(1.2, function()
+				ensureThreadIdentity()
+				if isDestroyed or not isRunning or pendingTargetServer ~= retrySrv then
+					isRetryingFull = false
+					isTeleporting = false
+					return
+				end
+				isTeleporting = true
+				pcall(function()
+					TeleportService:TeleportToPlaceInstance(retrySrv.PlaceId or CURRENT_PLACE_ID, retrySrv.JobId, LocalPlayer)
+				end)
+			end)
+		else
+			stats.statusText = "Roblox đang chuyển SV, chờ 1.5s..."
+			updateInfoBox()
+			task.delay(1.5, function()
+				isTeleporting = false
+			end)
+		end
 		return
 	end
 
-	-- Nếu SV Full và vẫn còn lượt thử lại -> giữ isTeleporting = true trong lúc chờ 0.5s để vòng lặp hop không chen ngang
+	-- Nếu SV Full và vẫn còn lượt thử lại -> khóa isRetryingFull = true & isTeleporting = true để không gọi SV khác
 	if teleportResult == Enum.TeleportResult.GameFull and pendingTargetServer and pendingRetryAttempt < CONFIG.RetryFullCount then
 		pendingRetryAttempt = pendingRetryAttempt + 1
+		isRetryingFull = true
 		isTeleporting = true
 		stats.statusText = string.format("Join FULL [Thử %d/%d] (%s)...", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(pendingTargetServer.Name or "SV"))
 		pushLog(string.format("SV Full -> Thử lại lần %d/%d (%s)", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(pendingTargetServer.Name or pendingTargetServer.JobId)))
@@ -1747,6 +1767,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 		task.delay(CONFIG.RetryFullDelay, function()
 			ensureThreadIdentity()
 			if isDestroyed or not isRunning or pendingTargetServer ~= retrySrv then
+				isRetryingFull = false
 				isTeleporting = false
 				return
 			end
@@ -1754,6 +1775,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 				TeleportService:TeleportToPlaceInstance(retrySrv.PlaceId or CURRENT_PLACE_ID, retrySrv.JobId, LocalPlayer)
 			end)
 			if not tpOk then
+				isRetryingFull = false
 				isTeleporting = false
 				blacklistedJobs[retrySrv.JobId] = true
 				pendingTargetServer = nil
@@ -1764,6 +1786,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 		return
 	end
 
+	isRetryingFull = false
 	isTeleporting = false
 	if pendingTargetServer and pendingTargetServer.JobId then
 		blacklistedJobs[pendingTargetServer.JobId] = true
@@ -2150,7 +2173,7 @@ local function findAndHopInternal()
 end
 
 function findAndHop()
-	if isTeleporting or isDestroyed or isScanning then
+	if isTeleporting or isDestroyed or isScanning or isRetryingFull then
 		return
 	end
 	isScanning = true
