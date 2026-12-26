@@ -1727,13 +1727,15 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	ensureThreadIdentity()
 	if player ~= LocalPlayer or isDestroyed then return end
 
-	-- Nếu Roblox đang xử lý teleport hoặc Flooded trong lúc đang retry SV Full -> đợi 1.2s rồi thử lại đúng SV đó, không đổi SV khác
+	-- Nếu Roblox đang xử lý teleport hoặc Flooded trong lúc đang nhắm tới pendingTargetServer -> giữ khóa & thử lại đúng SV đó
 	if teleportResult == Enum.TeleportResult.IsTeleporting or (teleportResult == Enum.TeleportResult.Flooded and pendingTargetServer and pendingRetryAttempt < CONFIG.RetryFullCount) then
 		local retrySrv = pendingTargetServer
-		if retrySrv and isRetryingFull then
+		if retrySrv and not isJobBlocked(retrySrv.JobId) then
+			isRetryingFull = true
+			isTeleporting = true
 			stats.statusText = string.format("Đang xử lý TP, chờ thử lại %d/%d (%s)...", pendingRetryAttempt, CONFIG.RetryFullCount, tostring(retrySrv.Name or "SV"))
 			updateInfoBox()
-			task.delay(1.2, function()
+			task.delay(1.5, function()
 				ensureThreadIdentity()
 				if isDestroyed or not isRunning or pendingTargetServer ~= retrySrv then
 					isRetryingFull = false
@@ -1746,6 +1748,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 				end)
 			end)
 		else
+			isRetryingFull = false
 			stats.statusText = "Roblox đang chuyển SV, chờ 1.5s..."
 			updateInfoBox()
 			task.delay(1.5, function()
@@ -1805,7 +1808,7 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	updateInfoBox()
 
 	if isRunning then
-		local waitSec = (teleportResult == Enum.TeleportResult.Flooded) and 1.0 or 0.1
+		local waitSec = (teleportResult == Enum.TeleportResult.Flooded) and 1.2 or 0.5
 		tryNextServerImmediately(waitSec)
 	end
 end)
