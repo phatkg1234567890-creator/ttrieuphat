@@ -6,6 +6,8 @@ local UserInputService = game:GetService("UserInputService")
 local CollectionService = game:GetService("CollectionService")
 local HttpService = game:GetService("HttpService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
@@ -25,10 +27,12 @@ local CONFIG = {
 	PreferNewestInWindow = false,     -- Ưu tiên SV mới nhất trong mốc
 	RegionFilter = "ALL",             -- ALL, Singapore, US, Japan, Germany...
 	ScanInterval = 0.5,               -- Chu kỳ quét lại (giây, không đợi 4s)
-	BlacklistResetSec = 90,           -- Tự xóa SV blacklist (15s)
+	BlacklistResetSec = 15,           -- Tự xóa SV blacklist (15s)
 	WebhookEnabled = false,           -- Gửi thông báo Discord khi rơi vật phẩm
 	WebhookUrl = "",                  -- Dán link Discord Webhook vào đây hoặc trên UI
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
+	LowGfx15Fps = false,              -- Giảm đồ họa + giới hạn 15 FPS
+	Disable3DRender = false,          -- Tắt Render 3D (RunService:Set3dRenderingEnabled)
 	ToggleKey = Enum.KeyCode.RightShift,
 }
 	
@@ -182,6 +186,8 @@ local function saveSettings()
 		WebhookEnabled = CONFIG.WebhookEnabled,
 		WebhookUrl = CONFIG.WebhookUrl,
 		SkillEnabled = CONFIG.SkillEnabled,
+		LowGfx15Fps = CONFIG.LowGfx15Fps,
+		Disable3DRender = CONFIG.Disable3DRender,
 		TotalChestsCollected = stats and stats.totalChestsCollected or 0,
 		SK = skState,
 		HYDRA = hydraState,
@@ -222,6 +228,8 @@ local function loadSettings()
 			if typeof(data.ScanInterval) == "number" then CONFIG.ScanInterval = math.max(0.3, math.min(data.ScanInterval, 1)) end
 			if typeof(data.WebhookEnabled) == "boolean" then CONFIG.WebhookEnabled = data.WebhookEnabled end
 			if typeof(data.WebhookUrl) == "string" then CONFIG.WebhookUrl = data.WebhookUrl end
+			if typeof(data.LowGfx15Fps) == "boolean" then CONFIG.LowGfx15Fps = data.LowGfx15Fps end
+			if typeof(data.Disable3DRender) == "boolean" then CONFIG.Disable3DRender = data.Disable3DRender end
 			if typeof(data.TotalChestsCollected) == "number" then stats.totalChestsCollected = math.max(0, math.floor(data.TotalChestsCollected)) end
 			if typeof(data.SkillEnabled) == "table" then
 				for _, k in ipairs({ "Z", "X", "C", "V", "E" }) do
@@ -826,8 +834,8 @@ MiniIconGrad.Rotation = 90
 MiniIconGrad.Parent = MiniIconBtn
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.fromOffset(390, 552)
-MainFrame.Position = UDim2.new(0, 14, 0.5, -215)
+MainFrame.Size = UDim2.fromOffset(390, 588)
+MainFrame.Position = UDim2.new(0, 14, 0.5, -229)
 MainFrame.BackgroundColor3 = Color3.fromRGB(19, 21, 28)
 MainFrame.BorderSizePixel = 0
 MainFrame.Active = true
@@ -1223,6 +1231,34 @@ for i, sName in ipairs(SKILL_NAMES_ORDER) do
 	skillToggleBtns[sName] = sb
 end
 
+-- Performance Row: Low GFX + 15 FPS & Disable 3D Render (y = 362)
+local PerfRow = Instance.new("Frame")
+PerfRow.Size = UDim2.new(1, 0, 0, 28)
+PerfRow.Position = UDim2.fromOffset(0, 362)
+PerfRow.BackgroundTransparency = 1
+PerfRow.Parent = MainPanel
+
+local LowGfxBtn = Instance.new("TextButton")
+LowGfxBtn.Size = UDim2.new(0.52, -3, 1, 0)
+LowGfxBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+LowGfxBtn.Font = Enum.Font.GothamBold
+LowGfxBtn.Text = "GIẢM ĐỒ HỌA + 15FPS: OFF"
+LowGfxBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+LowGfxBtn.TextSize = 10
+LowGfxBtn.Parent = PerfRow
+Instance.new("UICorner", LowGfxBtn).CornerRadius = UDim.new(0, 6)
+
+local Render3DBtn = Instance.new("TextButton")
+Render3DBtn.Size = UDim2.new(0.48, -3, 1, 0)
+Render3DBtn.Position = UDim2.new(0.52, 3, 0, 0)
+Render3DBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+Render3DBtn.Font = Enum.Font.GothamBold
+Render3DBtn.Text = "TẮT RENDER 3D: OFF"
+Render3DBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+Render3DBtn.TextSize = 10
+Render3DBtn.Parent = PerfRow
+Instance.new("UICorner", Render3DBtn).CornerRadius = UDim.new(0, 6)
+
 -- ===================== WINDOWS PANEL (SK / HYDRA) =====================
 local WinTop = Instance.new("Frame")
 WinTop.Size = UDim2.new(1, 0, 0, 26)
@@ -1335,6 +1371,55 @@ end)
 -- ===================== ĐỒNG BỘ UI =====================
 local showWindowsPage = false
 
+local function applyLowGfxAndFps(enabled)
+	pcall(function()
+		if typeof(setfpscap) == "function" then
+			setfpscap(enabled and 15 or 60)
+		end
+	end)
+	if not enabled then
+		return
+	end
+	pcall(function()
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+	end)
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		for _, v in ipairs(Lighting:GetChildren()) do
+			if v:IsA("PostEffect") or v:IsA("BloomEffect") or v:IsA("BlurEffect") or v:IsA("SunRaysEffect") or v:IsA("ColorCorrectionEffect") or v:IsA("DepthOfFieldEffect") then
+				v.Enabled = false
+			end
+		end
+	end)
+	pcall(function()
+		local terrain = workspace:FindFirstChildOfClass("Terrain")
+		if terrain then
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 0
+		end
+	end)
+	task.spawn(function()
+		pcall(function()
+			for _, desc in ipairs(workspace:GetDescendants()) do
+				if desc:IsA("ParticleEmitter") or desc:IsA("Trail") or desc:IsA("Beam") or desc:IsA("Fire") or desc:IsA("Smoke") or desc:IsA("Sparkles") then
+					desc.Enabled = false
+				elseif desc:IsA("BasePart") then
+					desc.CastShadow = false
+				end
+			end
+		end)
+	end)
+end
+
+local function apply3DRender(disable3D)
+	pcall(function()
+		RunService:Set3dRenderingEnabled(not disable3D)
+	end)
+end
+
 local function syncAllControls()
 	local isSKMode = (CONFIG.BossMode == "SEAKING")
 	local isHydraMode = (CONFIG.BossMode == "HYDRA")
@@ -1384,6 +1469,10 @@ local function syncAllControls()
 	end
 	LeadLabel.Text = string.format("Chờ Boss sắp ra: <= %dp (0-20p)", CONFIG.LeadMinutes)
 	RetryLabel.Text = string.format("Thử Join lại SV Full: %dx (Cố định 0.5s)", CONFIG.RetryFullCount)
+	LowGfxBtn.Text = "GIẢM ĐỒ HỌA + 15FPS: " .. (CONFIG.LowGfx15Fps and "ON" or "OFF")
+	LowGfxBtn.BackgroundColor3 = CONFIG.LowGfx15Fps and Color3.fromRGB(46, 138, 92) or Color3.fromRGB(48, 54, 68)
+	Render3DBtn.Text = "TẮT RENDER 3D: " .. (CONFIG.Disable3DRender and "ON" or "OFF")
+	Render3DBtn.BackgroundColor3 = CONFIG.Disable3DRender and Color3.fromRGB(168, 110, 21) or Color3.fromRGB(48, 54, 68)
 	updateWindowsTabCount()
 	saveSettings()
 end
@@ -1453,6 +1542,12 @@ local initOk, initErr = pcall(function()
 	rebuildWindowsGrid()
 	syncAllControls()
 	updateInfoBox()
+	if CONFIG.LowGfx15Fps then
+		applyLowGfxAndFps(true)
+	end
+	if CONFIG.Disable3DRender then
+		apply3DRender(true)
+	end
 end)
 if not initOk then
 	InfoLabel.Text = "Lỗi khởi tạo UI: " .. tostring(initErr)
@@ -1617,6 +1712,18 @@ for _, sName in ipairs(SKILL_NAMES_ORDER) do
 	end
 end
 
+LowGfxBtn.MouseButton1Click:Connect(function()
+	CONFIG.LowGfx15Fps = not CONFIG.LowGfx15Fps
+	applyLowGfxAndFps(CONFIG.LowGfx15Fps)
+	syncAllControls()
+end)
+
+Render3DBtn.MouseButton1Click:Connect(function()
+	CONFIG.Disable3DRender = not CONFIG.Disable3DRender
+	apply3DRender(CONFIG.Disable3DRender)
+	syncAllControls()
+end)
+
 -- Kéo thả & bấm nút Icon nổi để mở/đóng bảng chức năng
 do
 	local draggingIcon = false
@@ -1654,7 +1761,7 @@ local minimized = false
 MinBtn.MouseButton1Click:Connect(function()
 	minimized = not minimized
 	Content.Visible = not minimized
-	MainFrame.Size = minimized and UDim2.fromOffset(390, 36) or UDim2.fromOffset(390, 552)
+	MainFrame.Size = minimized and UDim2.fromOffset(390, 36) or UDim2.fromOffset(390, 588)
 	MinBtn.Text = minimized and "+" or "-"
 end)
 
