@@ -25,7 +25,7 @@ local CONFIG = {
 	PreferNewestInWindow = false,     -- Ưu tiên SV mới nhất trong mốc
 	RegionFilter = "ALL",             -- ALL, Singapore, US, Japan, Germany...
 	ScanInterval = 0.5,               -- Chu kỳ quét lại (giây, không đợi 4s)
-	BlacklistResetSec = 15,           -- Tự xóa SV blacklist (15s)
+	BlacklistResetSec = 60,           -- Tự xóa SV blacklist (60s)
 	WebhookEnabled = false,           -- Gửi thông báo Discord khi rơi vật phẩm
 	WebhookUrl = "",                  -- Dán link Discord Webhook vào đây hoặc trên UI
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
