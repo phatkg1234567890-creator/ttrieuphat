@@ -25,9 +25,9 @@ local CONFIG = {
 	ApiBaseUrl = "https://polished-base-f2f2.phatkg1234567890.workers.dev/", -- Đổi thành URL VPS / Cloudflare của bạn
 	ApiKey = "",                          -- Điền nếu api_server.js có đặt API_KEY
 	BossMode = "BOTH",                    -- "SEAKING", "HYDRA", hoặc "BOTH"
-	LeadSeconds = 60,                     -- Chờ boss tối đa 1 phút (60 giây)
+	LeadSeconds = 180,                    -- Giữ server / chờ boss tối đa 3 phút (180 giây)
 	ReportInterval = 15,                   -- Gửi thông tin PoseIsland lên API mỗi 3s
-	AssignCheckInterval = 2,              -- Hỏi API gán server mỗi 2s khi cần hop
+	AssignCheckInterval = 1.5,            -- Hỏi API gán server mỗi 1.5s để TP ngay khi có server hợp lệ
 	AutoHop = true,                       -- Tự động bật Auto Hop khi chạy script
 	AutoEnterGame = true,
 	AutoAttackBoss = true,
@@ -821,34 +821,36 @@ TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, erro
 	end
 end)
 
-local function hopRandomToScanPose()
+local function fetchCandidateServers(preferPublicAsc)
 	local candidateServers = {}
 
-	local ok, remote = pcall(function()
-		return ReplicatedStorage:WaitForChild("Chest")
-			:WaitForChild("Assets")
-			:WaitForChild("Modules")
-			:WaitForChild("Network")
-			:WaitForChild("ClientNetwork")
-			:WaitForChild("GetServerLists")
-	end)
-	if ok and remote then
-		local fetchOk, servers = pcall(function()
-			return remote:InvokeServer(nil)
+	if not preferPublicAsc then
+		local ok, remote = pcall(function()
+			return ReplicatedStorage:WaitForChild("Chest")
+				:WaitForChild("Assets")
+				:WaitForChild("Modules")
+				:WaitForChild("Network")
+				:WaitForChild("ClientNetwork")
+				:WaitForChild("GetServerLists")
 		end)
-		if fetchOk and type(servers) == "table" then
-			for _, srv in ipairs(servers) do
-				table.insert(candidateServers, {
-					jobId = srv.JobId,
-					placeId = tonumber(srv.PlaceId or CURRENT_PLACE_ID) or CURRENT_PLACE_ID,
-					players = tonumber(srv.Players or srv.Playing or 0) or 0,
-					maxPlayers = tonumber(srv.MaxPlayers or 12) or 12,
-				})
+		if ok and remote then
+			local fetchOk, servers = pcall(function()
+				return remote:InvokeServer(nil)
+			end)
+			if fetchOk and type(servers) == "table" then
+				for _, srv in ipairs(servers) do
+					table.insert(candidateServers, {
+						jobId = srv.JobId,
+						placeId = tonumber(srv.PlaceId or CURRENT_PLACE_ID) or CURRENT_PLACE_ID,
+						players = tonumber(srv.Players or srv.Playing or 0) or 0,
+						maxPlayers = tonumber(srv.MaxPlayers or 12) or 12,
+					})
+				end
 			end
 		end
 	end
 
-	-- Fallback sang Roblox Public API nếu GetServerLists trống/lỗi
+	-- Roblox Public API (sortOrder=Asc: ít người nhất trước)
 	if #candidateServers == 0 and httpRequest and CURRENT_PLACE_ID > 0 then
 		local apiUrl = string.format(
 			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100",
@@ -872,6 +874,15 @@ local function hopRandomToScanPose()
 		end
 	end
 
+	-- Nếu preferPublicAsc nhưng Public API lỗi/rate-limit -> fallback sang GetServerLists rồi sort ít người
+	if #candidateServers == 0 and preferPublicAsc then
+		return fetchCandidateServers(false)
+	end
+
+	return candidateServers
+end
+
+local function hopFromCandidates(candidateServers, labelPrefix)
 	local now = os.time()
 	for _, srv in ipairs(candidateServers) do
 		local jid = srv.jobId
@@ -880,21 +891,36 @@ local function hopRandomToScanPose()
 			if not exp or exp <= now then
 				visitedScanJobs[jid] = now + 300
 				saveVisitedScanJobs()
-				teleportToJob(srv.placeId, jid, "Không có boss -> Đổi SV #" .. string.sub(jid, 1, 6))
-				return
+				teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers))
+				return true
 			end
 		end
 	end
 
-	-- Nếu tất cả server đã nằm trong danh sách vừa ghé, reset lại để hop tiếp không bị kẹt
 	for _, srv in ipairs(candidateServers) do
 		local jid = srv.jobId
 		if jid and jid ~= "" and jid ~= CURRENT_JOB_ID and srv.players < srv.maxPlayers then
 			visitedScanJobs[jid] = now + 300
 			saveVisitedScanJobs()
-			teleportToJob(srv.placeId, jid, "Không có boss -> Đổi SV #" .. string.sub(jid, 1, 6))
-			return
+			teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers))
+			return true
 		end
+	end
+	return false
+end
+
+local function hopRandomToScanPose()
+	local candidates = fetchCandidateServers(false)
+	hopFromCandidates(candidates, "Không có boss -> Đổi SV")
+end
+
+local function hopToLeastPopulatedServer()
+	local candidates = fetchCandidateServers(true)
+	table.sort(candidates, function(a, b)
+		return (a.players or 999) < (b.players or 999)
+	end)
+	if not hopFromCandidates(candidates, "🎁 Nhường slot -> SV ít người") then
+		hopRandomToScanPose()
 	end
 end
 
@@ -981,47 +1007,81 @@ task.spawn(function()
 						account = ACCOUNT_NAME,
 						reason = "boss_dead",
 					})
-					findNextServerAndHop("🎁 Đã đủ 15s nhặt rương -> Hop server khác...")
+					hopToLeastPopulatedServer()
 				else
 					uiState.holdLine = string.format("🎁 Phát hiện %d rương -> Đang nhặt (%ds)", #chests, math.ceil(CONFIG.PostBossLootDelay - elapsed))
 					refreshUI()
 				end
 			elseif (seenBossAlive or firstChestLootedAt) and not boss and not chestLootDone then
 				zeroPoseSince = nil
-				local refTime = firstChestLootedAt or bossDiedAt
-				if not refTime then
-					bossDiedAt = os.clock()
-					refTime = bossDiedAt
-				end
-				local elapsed = os.clock() - refTime
-				if elapsed < CONFIG.PostBossLootDelay then
-					uiState.holdLine = string.format("⏳ Chờ nhặt rương: %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
-					refreshUI()
-				else
+				if firstChestLootedAt and #chests == 0 then
+					-- Đã nhặt hết rương (rương biến mất) -> lập tức nhường slot sang SV ít người
 					chestLootDone = true
+					seenBossAlive = false
+					bossDiedAt = nil
 					apiRequest("POST", "/api/release", {
 						jobId = CURRENT_JOB_ID,
 						account = ACCOUNT_NAME,
 						reason = "boss_dead",
 					})
-					seenBossAlive = false
-					bossDiedAt = nil
-					findNextServerAndHop("🎁 Đã đủ 15s nhặt rương -> Hop server khác...")
+					hopToLeastPopulatedServer()
+				else
+					local refTime = firstChestLootedAt or bossDiedAt
+					if not refTime then
+						bossDiedAt = os.clock()
+						refTime = bossDiedAt
+					end
+					local elapsed = os.clock() - refTime
+					if elapsed < CONFIG.PostBossLootDelay then
+						uiState.holdLine = string.format("⏳ Chờ nhặt rương: %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
+						refreshUI()
+					else
+						chestLootDone = true
+						apiRequest("POST", "/api/release", {
+							jobId = CURRENT_JOB_ID,
+							account = ACCOUNT_NAME,
+							reason = "boss_dead",
+						})
+						seenBossAlive = false
+						bossDiedAt = nil
+						hopToLeastPopulatedServer()
+					end
 				end
 			else
 				local shouldHoldSoon = false
 				if not chestLootDone and poseSec and poseSec <= CONFIG.LeadSeconds and doesModeMatch(isHydra) then
-					if poseSec > 0 then
-						zeroPoseSince = nil
-						shouldHoldSoon = true
-						uiState.holdLine = string.format("⏳ Giữ %s: %ds", isHydra and "HD" or "SK", poseSec)
-						refreshUI()
-					else
-						if not zeroPoseSince then zeroPoseSince = os.clock() end
-						if (os.clock() - zeroPoseSince) < ZERO_POSE_GRACE_SEC then
+					-- Nếu đang chờ Sea King nhưng trên API có Hydra hợp lệ -> TP sang Hydra ngay
+					if not isHydra and CONFIG.BossMode == "BOTH" then
+						local hydraQuery = string.format(
+							"/api/assign?account=%s&mode=HYDRA&leadSec=%d&currentJobId=%s",
+							HttpService:UrlEncode(ACCOUNT_NAME),
+							CONFIG.LeadSeconds,
+							HttpService:UrlEncode(CURRENT_JOB_ID)
+						)
+						local hRes = apiRequest("GET", hydraQuery, nil)
+						if hRes and hRes.assigned and hRes.jobId then
+							teleportToJob(
+								tonumber(hRes.placeId or CURRENT_PLACE_ID),
+								tostring(hRes.jobId),
+								string.format("🐉 API có Hydra #%s (%ds) -> TP ngay!", string.sub(hRes.jobId, 1, 6), tonumber(hRes.remainingSec or 0))
+							)
 							shouldHoldSoon = true
-							uiState.holdLine = string.format("⏳ Đợi boss ra (%ds)...", math.ceil(ZERO_POSE_GRACE_SEC - (os.clock() - zeroPoseSince)))
+						end
+					end
+
+					if not shouldHoldSoon and not isTeleporting then
+						if poseSec > 0 then
+							zeroPoseSince = nil
+							shouldHoldSoon = true
+							uiState.holdLine = string.format("⏳ Giữ %s: %ds", isHydra and "HD" or "SK", poseSec)
 							refreshUI()
+						else
+							if not zeroPoseSince then zeroPoseSince = os.clock() end
+							if (os.clock() - zeroPoseSince) < ZERO_POSE_GRACE_SEC then
+								shouldHoldSoon = true
+								uiState.holdLine = string.format("⏳ Đợi boss ra (%ds)...", math.ceil(ZERO_POSE_GRACE_SEC - (os.clock() - zeroPoseSince)))
+								refreshUI()
+							end
 						end
 					end
 				else
