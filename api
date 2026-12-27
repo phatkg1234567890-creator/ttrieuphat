@@ -24,7 +24,7 @@ local CONFIG = {
 	LeadSeconds = 180,                    -- Chờ boss tối đa 3 phút (180 giây)
 	ReportInterval = 15,                   -- Gửi thông tin PoseIsland lên API mỗi 3s
 	AssignCheckInterval = 2,              -- Hỏi API gán server mỗi 2s khi cần hop
-	AutoHop = false,                      -- Bật/tắt trên UI
+	AutoHop = true,                       -- Tự động bật Auto Hop khi chạy script
 	AutoEnterGame = true,
 	AutoAttackBoss = true,
 	AutoCollectChest = true,
@@ -42,13 +42,52 @@ local ACCOUNT_NAME = LocalPlayer and LocalPlayer.Name or "Unknown"
 
 local isRunning = CONFIG.AutoHop
 local isTeleporting = false
+local teleportStartedAt = 0
+local lastTeleportJobId = nil
 local isDestroyed = false
 local apiConnected = false
 local seenBossAlive = false
 local bossDiedAt = nil
 local zeroPoseSince = nil
 local ZERO_POSE_GRACE_SEC = 10 -- Nếu Pose về 0s quá 10s mà không thấy boss -> đổi server khác
-local visitedScanJobs = { [CURRENT_JOB_ID] = os.time() + 300 }
+local VISITED_JOBS_FILE = "PoseApiHop_VisitedJobs.json"
+local visitedScanJobs = {}
+
+local function loadVisitedScanJobs()
+	local now = os.time()
+	visitedScanJobs[CURRENT_JOB_ID] = now + 300
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
+	local ok, raw = pcall(function()
+		return isfile(VISITED_JOBS_FILE) and readfile(VISITED_JOBS_FILE) or nil
+	end)
+	if ok and type(raw) == "string" and raw ~= "" then
+		local decOk, tbl = pcall(function() return HttpService:JSONDecode(raw) end)
+		if decOk and type(tbl) == "table" then
+			for jid, exp in pairs(tbl) do
+				if type(jid) == "string" and type(exp) == "number" and exp > now then
+					visitedScanJobs[jid] = exp
+				end
+			end
+		end
+	end
+end
+
+local function saveVisitedScanJobs()
+	if type(writefile) ~= "function" then return end
+	local now = os.time()
+	local clean = {}
+	for jid, exp in pairs(visitedScanJobs) do
+		if type(exp) == "number" and exp > now then
+			clean[jid] = exp
+		else
+			visitedScanJobs[jid] = nil
+		end
+	end
+	pcall(writefile, VISITED_JOBS_FILE, HttpService:JSONEncode(clean))
+end
+
+loadVisitedScanJobs()
+saveVisitedScanJobs()
 
 local itemStats = {
 	skFin = 0,
@@ -708,6 +747,11 @@ end
 local function teleportToJob(placeId, jobId, reasonText)
 	if isTeleporting or not jobId or jobId == "" or jobId == CURRENT_JOB_ID then return end
 	isTeleporting = true
+	teleportStartedAt = os.clock()
+	lastTeleportJobId = jobId
+	visitedScanJobs[jobId] = os.time() + 300
+	saveVisitedScanJobs()
+
 	uiState.holdLine = reasonText or ("Đang vào SV #" .. string.sub(jobId, 1, 6))
 	refreshUI()
 
@@ -716,6 +760,7 @@ local function teleportToJob(placeId, jobId, reasonText)
 	end)
 	if not ok then
 		isTeleporting = false
+		lastTeleportJobId = nil
 		uiState.holdLine = "Teleport lỗi: " .. tostring(err)
 		apiRequest("POST", "/api/release", {
 			jobId = jobId,
@@ -724,6 +769,25 @@ local function teleportToJob(placeId, jobId, reasonText)
 		})
 	end
 end
+
+TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
+	if player ~= LocalPlayer then return end
+	local failedJob = lastTeleportJobId
+	isTeleporting = false
+	lastTeleportJobId = nil
+	uiState.holdLine = "Vào SV thất bại -> Đang tìm SV khác..."
+	refreshUI()
+	if failedJob then
+		local reason = (teleportResult == Enum.TeleportResult.GameFull) and "full" or "teleport_fail"
+		task.spawn(function()
+			apiRequest("POST", "/api/release", {
+				jobId = failedJob,
+				account = ACCOUNT_NAME,
+				reason = reason,
+			})
+		end)
+	end
+end)
 
 local function hopRandomToScanPose()
 	local candidateServers = {}
@@ -783,6 +847,7 @@ local function hopRandomToScanPose()
 			local exp = visitedScanJobs[jid]
 			if not exp or exp <= now then
 				visitedScanJobs[jid] = now + 300
+				saveVisitedScanJobs()
 				teleportToJob(srv.placeId, jid, "Không có boss -> Đổi SV #" .. string.sub(jid, 1, 6))
 				return
 			end
@@ -794,6 +859,7 @@ local function hopRandomToScanPose()
 		local jid = srv.jobId
 		if jid and jid ~= "" and jid ~= CURRENT_JOB_ID and srv.players < srv.maxPlayers then
 			visitedScanJobs[jid] = now + 300
+			saveVisitedScanJobs()
 			teleportToJob(srv.placeId, jid, "Không có boss -> Đổi SV #" .. string.sub(jid, 1, 6))
 			return
 		end
@@ -810,6 +876,10 @@ end)
 
 task.spawn(function()
 	while not isDestroyed do
+		if isTeleporting and (os.clock() - teleportStartedAt) > 12 then
+			isTeleporting = false
+			lastTeleportJobId = nil
+		end
 		if isRunning and not isTeleporting then
 			local poseText, poseSec, isHydra = getPoseSeaInfo()
 			local boss = findActiveBoss()
