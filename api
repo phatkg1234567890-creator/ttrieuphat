@@ -29,7 +29,7 @@ local CONFIG = {
 	AutoAttackBoss = true,
 	AutoCollectChest = true,
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
-	PostBossLootDelay = 12,               -- Đợi 12s sau khi boss chết để nhặt rương rồi nhả slot
+	PostBossLootDelay = 10,               -- Nhặt rương xong 10s tự hop server tiếp theo
 	ToggleKey = Enum.KeyCode.RightShift,
 }
 
@@ -48,6 +48,8 @@ local isDestroyed = false
 local apiConnected = false
 local seenBossAlive = false
 local bossDiedAt = nil
+local firstChestLootedAt = nil
+local chestLootDone = false
 local zeroPoseSince = nil
 local ZERO_POSE_GRACE_SEC = 10 -- Nếu Pose về 0s quá 10s mà không thấy boss -> đổi server khác
 local VISITED_JOBS_FILE = "PoseApiHop_VisitedJobs.json"
@@ -906,20 +908,45 @@ task.spawn(function()
 
 			if boss and doesModeMatch(isHydra) then
 				zeroPoseSince = nil
+				bossDiedAt = nil
+				firstChestLootedAt = nil
+				chestLootDone = false
 				uiState.holdLine = "⚔️ Boss đang sống -> Giữ server!"
 				refreshUI()
-			elseif #chests > 0 and CONFIG.AutoCollectChest then
+			elseif #chests > 0 and CONFIG.AutoCollectChest and not chestLootDone then
 				zeroPoseSince = nil
-				uiState.holdLine = string.format("🎁 Đang có %d rương -> Giữ server!", #chests)
-				refreshUI()
-			elseif seenBossAlive and not boss then
+				if firstChestLootedAt then
+					local elapsed = os.clock() - firstChestLootedAt
+					if elapsed >= CONFIG.PostBossLootDelay then
+						chestLootDone = true
+						seenBossAlive = false
+						bossDiedAt = nil
+						apiRequest("POST", "/api/release", {
+							jobId = CURRENT_JOB_ID,
+							account = ACCOUNT_NAME,
+							reason = "boss_dead",
+						})
+					else
+						uiState.holdLine = string.format("🎁 Đã nhặt rương -> Hop sau %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
+						refreshUI()
+					end
+				else
+					uiState.holdLine = string.format("🎁 Đang có %d rương -> Đang nhặt...", #chests)
+					refreshUI()
+				end
+			elseif (seenBossAlive or firstChestLootedAt) and not boss and not chestLootDone then
 				zeroPoseSince = nil
-				if not bossDiedAt then bossDiedAt = os.clock() end
-				local elapsed = os.clock() - bossDiedAt
+				local refTime = firstChestLootedAt or bossDiedAt
+				if not refTime then
+					bossDiedAt = os.clock()
+					refTime = bossDiedAt
+				end
+				local elapsed = os.clock() - refTime
 				if elapsed < CONFIG.PostBossLootDelay then
 					uiState.holdLine = string.format("⏳ Chờ nhặt rương: %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
 					refreshUI()
 				else
+					chestLootDone = true
 					apiRequest("POST", "/api/release", {
 						jobId = CURRENT_JOB_ID,
 						account = ACCOUNT_NAME,
@@ -930,7 +957,7 @@ task.spawn(function()
 				end
 			else
 				local shouldHoldSoon = false
-				if poseSec and poseSec <= CONFIG.LeadSeconds and doesModeMatch(isHydra) then
+				if not chestLootDone and poseSec and poseSec <= CONFIG.LeadSeconds and doesModeMatch(isHydra) then
 					if poseSec > 0 then
 						zeroPoseSince = nil
 						shouldHoldSoon = true
@@ -984,11 +1011,15 @@ task.spawn(function()
 		if CONFIG.AutoCollectChest and not isTeleporting then
 			local chests = getActiveChests()
 			local boss = findActiveBoss()
-			if #chests > 0 and not boss then
+			if #chests > 0 and not boss and not chestLootDone then
 				for _, chest in ipairs(chests) do
-					if isDestroyed or not CONFIG.AutoCollectChest or isTeleporting then break end
+					if isDestroyed or not CONFIG.AutoCollectChest or isTeleporting or chestLootDone then break end
 					local ok = collectSingleChest(chest)
-					if ok and not seenChests[chest] then
+					if ok then
+						if not firstChestLootedAt then
+							firstChestLootedAt = os.clock()
+						end
+						if not seenChests[chest] then
 						seenChests[chest] = true
 						local cname = string.lower(tostring(chest:GetAttribute("Name") or chest.Name))
 						if string.find(cname, "hydra", 1, true) then
