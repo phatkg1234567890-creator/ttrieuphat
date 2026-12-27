@@ -15,6 +15,10 @@ local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+	task.wait(0.1)
+	LocalPlayer = Players.LocalPlayer
+end
 
 -- ===================== CẤU HÌNH =====================
 local CONFIG = {
@@ -422,10 +426,24 @@ local function doesModeMatch(isHydra)
 end
 
 -- ===================== UI PIXEL HUB =====================
+local function getUiParent()
+	if type(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then return hui end
+	end
+	local ok, cg = pcall(function() return CoreGui end)
+	if ok and cg then return cg end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local uiParent = getUiParent()
+
 local function destroyExistingUI()
 	pcall(function()
-		local old = CoreGui:FindFirstChild("PixelHubPoseHopUI")
+		local old = uiParent:FindFirstChild("PixelHubPoseHopUI")
 		if old then old:Destroy() end
+		local oldCg = CoreGui:FindFirstChild("PixelHubPoseHopUI")
+		if oldCg then oldCg:Destroy() end
 	end)
 end
 
@@ -435,8 +453,20 @@ local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "PixelHubPoseHopUI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-pcall(function() ScreenGui.Parent = CoreGui end)
-if not ScreenGui.Parent then
+
+local parented = false
+if type(gethui) == "function" then
+	parented = pcall(function()
+		local hui = gethui()
+		if hui then ScreenGui.Parent = hui end
+	end) and ScreenGui.Parent ~= nil
+end
+if not parented then
+	parented = pcall(function()
+		ScreenGui.Parent = CoreGui
+	end) and ScreenGui.Parent ~= nil
+end
+if not parented then
 	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 end
 
