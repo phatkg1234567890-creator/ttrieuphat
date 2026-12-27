@@ -1,0 +1,901 @@
+-- PoseIsland API Boss Hop (Standalone) - Pixel Hub Style
+-- Hoạt động cùng api_server.js:
+--   1. Đọc thông tin PoseIsland / Boss / Đảo trong game -> gửi lên API lưu lại
+--   2. Khi boss sắp ra (<= LeadSeconds) hoặc đang sống -> API gán server cho các account nhảy vào
+--   3. Nếu API chưa có server nào sắp ra -> tự hop sang server khác để quét & nạp dữ liệu cho API
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local UserInputService = game:GetService("UserInputService")
+local CollectionService = game:GetService("CollectionService")
+local HttpService = game:GetService("HttpService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ===================== CẤU HÌNH =====================
+local CONFIG = {
+	ApiBaseUrl = "https://polished-base-f2f2.phatkg1234567890.workers.dev/", -- Đổi thành URL VPS / Cloudflare của bạn
+	ApiKey = "",                          -- Điền nếu api_server.js có đặt API_KEY
+	BossMode = "BOTH",                    -- "SEAKING", "HYDRA", hoặc "BOTH"
+	LeadSeconds = 180,                    -- Chờ boss tối đa 3 phút (180 giây)
+	ReportInterval = 15,                   -- Gửi thông tin PoseIsland lên API mỗi 3s
+	AssignCheckInterval = 2,              -- Hỏi API gán server mỗi 2s khi cần hop
+	AutoHop = false,                      -- Bật/tắt trên UI
+	AutoEnterGame = true,
+	AutoAttackBoss = true,
+	AutoCollectChest = true,
+	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
+	PostBossLootDelay = 12,               -- Đợi 12s sau khi boss chết để nhặt rương rồi nhả slot
+	ToggleKey = Enum.KeyCode.RightShift,
+}
+
+local SEAKING_NAMES = { ["SeaKing"] = true, ["Sea King"] = true }
+local HYDRA_NAMES = { ["HydraSeaKing"] = true, ["Hydra"] = true }
+
+local CURRENT_JOB_ID = tostring(game.JobId or "")
+local CURRENT_PLACE_ID = tonumber(game.PlaceId or 0) or 0
+local ACCOUNT_NAME = LocalPlayer and LocalPlayer.Name or "Unknown"
+
+local isRunning = CONFIG.AutoHop
+local isTeleporting = false
+local isDestroyed = false
+local apiConnected = false
+local seenBossAlive = false
+local bossDiedAt = nil
+local visitedScanJobs = { [CURRENT_JOB_ID] = os.time() + 300 }
+
+local itemStats = {
+	skFin = 0,
+	hydraTail = 0,
+	seaWraith = 0,
+	skBlood = 0,
+	chestHD = 0,
+	chestSK = 0,
+}
+
+local uiState = {
+	bossTag = "[SK]",
+	poseText = "--:--",
+	hpLine = "HP HD/SK: CHỜ BOSS • API SYNC",
+	holdLine = "⏳ Đang chờ bật Auto Hop...",
+	islandText = "Chưa nổi",
+}
+
+-- ===================== HTTP WRAPPER =====================
+local httpRequest = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
+
+local function apiRequest(method, path, bodyTable)
+	if not httpRequest then
+		apiConnected = false
+		return nil, "Executor không hỗ trợ request()"
+	end
+	local url = CONFIG.ApiBaseUrl:gsub("/+$", "") .. path
+	local headers = { ["Content-Type"] = "application/json" }
+	if CONFIG.ApiKey ~= "" then
+		headers["x-api-key"] = CONFIG.ApiKey
+	end
+	local reqOpts = {
+		Url = url,
+		Method = method,
+		Headers = headers,
+	}
+	if bodyTable ~= nil then
+		reqOpts.Body = HttpService:JSONEncode(bodyTable)
+	end
+
+	local ok, res = pcall(httpRequest, reqOpts)
+	if not ok or type(res) ~= "table" then
+		apiConnected = false
+		return nil, tostring(res)
+	end
+	local code = tonumber(res.StatusCode or res.Status or 0) or 0
+	if code < 200 or code >= 300 then
+		apiConnected = false
+		return nil, "HTTP " .. tostring(code)
+	end
+	local decOk, decoded = pcall(function()
+		return HttpService:JSONDecode(res.Body)
+	end)
+	if not decOk then
+		apiConnected = false
+		return nil, "JSONDecode fail"
+	end
+	apiConnected = true
+	return decoded, nil
+end
+
+-- ===================== ĐỌC POSE / ĐẢO / BOSS =====================
+local function parsePoseSeconds(text)
+	if type(text) ~= "string" or text == "" then return nil end
+	local lower = string.lower(text)
+	if string.find(lower, "spawn", 1, true)
+		or string.find(lower, "live", 1, true)
+		or string.find(lower, "ready", 1, true)
+		or string.find(lower, "unleash", 1, true) then
+		return 0
+	end
+	local h = tonumber(string.match(lower, "(%d+)%s*h")) or 0
+	local m = tonumber(string.match(lower, "(%d+)%s*m")) or 0
+	local s = tonumber(string.match(lower, "(%d+)%s*s")) or 0
+	if h > 0 or m > 0 or s > 0 then
+		return h * 3600 + m * 60 + s
+	end
+	local a, b, c = string.match(lower, "(%d+):(%d+):(%d+)")
+	if a and b and c then
+		return tonumber(a) * 3600 + tonumber(b) * 60 + tonumber(c)
+	end
+	local m2, s2 = string.match(lower, "(%d+):(%d+)")
+	if m2 and s2 then
+		return tonumber(m2) * 60 + tonumber(s2)
+	end
+	return nil
+end
+
+local function getPoseSeaInfo()
+	local text, isHydra = nil, false
+	pcall(function()
+		text = ReplicatedStorage:GetAttribute("SeaMonsterSpawnText")
+		if not text or text == "" then
+			local pg = LocalPlayer:FindFirstChild("PlayerGui")
+			local lbl = pg and pg:FindFirstChild("MainGui")
+				and pg.MainGui:FindFirstChild("StarterFrame")
+				and pg.MainGui.StarterFrame:FindFirstChild("LegacyPoseFrame")
+				and pg.MainGui.StarterFrame.LegacyPoseFrame:FindFirstChild("SecondSea")
+				and pg.MainGui.StarterFrame.LegacyPoseFrame.SecondSea:FindFirstChild("SKTimeLabel")
+			if lbl and lbl:IsA("TextLabel") then
+				text = lbl.Text
+			end
+		end
+		isHydra = ReplicatedStorage:GetAttribute("Hydra") == true
+	end)
+	local sec = parsePoseSeconds(text)
+	return tostring(text or "--:--"), sec, isHydra
+end
+
+local function isIslandSpawned()
+	local found = false
+	pcall(function()
+		local islandFolder = workspace:FindFirstChild("Island")
+		if islandFolder then
+			if islandFolder:FindFirstChild("Legacy Island1")
+				or islandFolder:FindFirstChild("Legacy Island2")
+				or islandFolder:FindFirstChild("Legacy Island3")
+				or islandFolder:FindFirstChild("SeaKingIsland")
+				or islandFolder:FindFirstChild("HydraIsland") then
+				found = true
+			end
+		end
+		for _, obj in ipairs(workspace:GetChildren()) do
+			local n = string.lower(obj.Name)
+			if string.find(n, "seakingisland", 1, true)
+				or string.find(n, "hydraisland", 1, true)
+				or string.find(n, "legacy island", 1, true) then
+				found = true
+				break
+			end
+		end
+	end)
+	return found
+end
+
+local function findActiveBoss()
+	local target = nil
+	pcall(function()
+		local containers = {
+			workspace:FindFirstChild("SeaMonster"),
+			workspace:FindFirstChild("Monster"),
+			workspace,
+		}
+		for _, container in ipairs(containers) do
+			if container then
+				for _, child in ipairs(container:GetChildren()) do
+					if SEAKING_NAMES[child.Name] or HYDRA_NAMES[child.Name] then
+						local hum = child:FindFirstChildOfClass("Humanoid")
+						if hum and hum.Health > 0 then
+							target = child
+							return
+						end
+					end
+				end
+			end
+		end
+	end)
+	return target
+end
+
+local function getActiveChests()
+	local list = {}
+	pcall(function()
+		for _, chest in ipairs(CollectionService:GetTagged("ChestReward")) do
+			local ok, valid = pcall(function()
+				return chest and chest.Parent and chest:IsDescendantOf(workspace)
+			end)
+			if ok and valid then
+				table.insert(list, chest)
+			end
+		end
+	end)
+	return list
+end
+
+local function getChestPrimaryPart(chest)
+	if chest:IsA("BasePart") then
+		return chest
+	elseif chest:IsA("Model") then
+		return chest.PrimaryPart or chest:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return chest:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function collectSingleChest(chest)
+	if not chest or not chest.Parent then
+		return false
+	end
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum or hum.Health <= 0 then
+		return false
+	end
+
+	local part = getChestPrimaryPart(chest)
+	if part then
+		hrp.CFrame = part.CFrame + Vector3.new(0, 2, 0)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+	end
+
+	local prompt = chest:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled then
+		if typeof(fireproximityprompt) == "function" then
+			pcall(fireproximityprompt, prompt)
+		else
+			pcall(function()
+				prompt:InputHoldBegin()
+				task.wait((prompt.HoldDuration or 0) + 0.05)
+				prompt:InputHoldEnd()
+			end)
+		end
+	end
+
+	for _, desc in ipairs(chest:GetDescendants()) do
+		if desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") then
+			if typeof(firetouchinterest) == "function" then
+				pcall(firetouchinterest, hrp, desc.Parent, 0)
+				pcall(firetouchinterest, hrp, desc.Parent, 1)
+			end
+		elseif desc:IsA("ClickDetector") then
+			if typeof(fireclickdetector) == "function" then
+				pcall(fireclickdetector, desc)
+			end
+		end
+	end
+
+	return true
+end
+
+local SKILL_KEYS = {
+	Enum.KeyCode.Z,
+	Enum.KeyCode.X,
+	Enum.KeyCode.C,
+	Enum.KeyCode.V,
+	Enum.KeyCode.E,
+}
+
+local function findToolByName(name)
+	if type(name) ~= "string" or name == "" or name == "None" then
+		return nil
+	end
+	local char = LocalPlayer.Character
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	if char then
+		local t = char:FindFirstChild(name)
+		if t and t:IsA("Tool") then return t end
+	end
+	if bp then
+		local t = bp:FindFirstChild(name)
+		if t and t:IsA("Tool") then return t end
+	end
+	local lowerTarget = string.lower(name)
+	for _, container in ipairs({ char, bp }) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") and string.lower(item.Name) == lowerTarget then
+					return item
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function getBestWeaponByStats()
+	local ps = LocalPlayer:FindFirstChild("PlayerStats")
+	if ps then
+		local meleeStat = ps:FindFirstChild("Melee") and tonumber(ps.Melee.Value) or 0
+		local swordStat = ps:FindFirstChild("sword") and tonumber(ps.sword.Value)
+			or (ps:FindFirstChild("Sword") and tonumber(ps.Sword.Value) or 0)
+		local dfStat = ps:FindFirstChild("DF") and tonumber(ps.DF.Value) or 0
+
+		local fsName = ps:FindFirstChild("FightingStyle") and tostring(ps.FightingStyle.Value) or ""
+		local swName = ps:FindFirstChild("SwordName") and tostring(ps.SwordName.Value) or ""
+		local dfName = ps:FindFirstChild("DFName") and tostring(ps.DFName.Value) or ""
+
+		local candidates = {
+			{ statName = "Melee", statVal = meleeStat, toolName = fsName },
+			{ statName = "Sword", statVal = swordStat, toolName = swName },
+			{ statName = "DF",    statVal = dfStat,    toolName = dfName },
+		}
+		table.sort(candidates, function(a, b) return a.statVal > b.statVal end)
+		for _, c in ipairs(candidates) do
+			local tool = findToolByName(c.toolName)
+			if tool then return tool, c.statName, c.statVal end
+		end
+	end
+
+	local char = LocalPlayer.Character
+	local bp = LocalPlayer:FindFirstChild("Backpack")
+	for _, container in ipairs({ char, bp }) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") and not string.find(string.lower(item.Name), "pose", 1, true) then
+					return item, "Fallback", 0
+				end
+			end
+		end
+	end
+	return nil, "None", 0
+end
+
+local function pressSkillKey(keyCode)
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+		task.wait(0.04)
+		VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+	end)
+end
+
+local function doNormalAttack(tool)
+	if tool then
+		pcall(function() tool:Activate() end)
+	end
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		local cx = cam and (cam.ViewportSize.X * 0.5) or 0
+		local cy = cam and (cam.ViewportSize.Y * 0.5) or 0
+		VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
+		task.wait(0.02)
+		VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
+	end)
+end
+
+local function doesModeMatch(isHydra)
+	if CONFIG.BossMode == "BOTH" then return true end
+	if CONFIG.BossMode == "HYDRA" then return isHydra == true end
+	return isHydra ~= true
+end
+
+-- ===================== UI PIXEL HUB =====================
+local function destroyExistingUI()
+	pcall(function()
+		local old = CoreGui:FindFirstChild("PixelHubPoseHopUI")
+		if old then old:Destroy() end
+	end)
+end
+
+destroyExistingUI()
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "PixelHubPoseHopUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function() ScreenGui.Parent = CoreGui end)
+if not ScreenGui.Parent then
+	ScreenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.fromOffset(390, 295)
+MainFrame.Position = UDim2.new(0.5, -195, 0.15, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(13, 15, 20)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(48, 54, 68)
+MainStroke.Thickness = 1.5
+MainStroke.Parent = MainFrame
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 6)
+MainCorner.Parent = MainFrame
+
+local Header = Instance.new("TextLabel")
+Header.Size = UDim2.new(1, 0, 0, 30)
+Header.BackgroundColor3 = Color3.fromRGB(18, 21, 28)
+Header.BorderSizePixel = 0
+Header.Font = Enum.Font.Code
+Header.Text = "▪ • ▪   PIXEL HUB   ▪ • ▪"
+Header.TextColor3 = Color3.fromRGB(246, 196, 69)
+Header.TextSize = 15
+Header.Parent = MainFrame
+
+local TopRow = Instance.new("Frame")
+TopRow.Size = UDim2.new(1, -20, 0, 24)
+TopRow.Position = UDim2.fromOffset(10, 36)
+TopRow.BackgroundTransparency = 1
+TopRow.Parent = MainFrame
+
+local PoseTimerLabel = Instance.new("TextLabel")
+PoseTimerLabel.Size = UDim2.new(0.45, 0, 1, 0)
+PoseTimerLabel.BackgroundTransparency = 1
+PoseTimerLabel.Font = Enum.Font.GothamBold
+PoseTimerLabel.TextXAlignment = Enum.TextXAlignment.Left
+PoseTimerLabel.Text = "[SK] --:--"
+PoseTimerLabel.TextColor3 = Color3.fromRGB(246, 196, 69)
+PoseTimerLabel.TextSize = 14
+PoseTimerLabel.Parent = TopRow
+
+local ServerMetaLabel = Instance.new("TextLabel")
+ServerMetaLabel.Size = UDim2.new(0.55, 0, 1, 0)
+ServerMetaLabel.Position = UDim2.new(0.45, 0, 0, 0)
+ServerMetaLabel.BackgroundTransparency = 1
+ServerMetaLabel.Font = Enum.Font.Code
+ServerMetaLabel.TextXAlignment = Enum.TextXAlignment.Right
+ServerMetaLabel.Text = "#------ · 0/12 · API✗"
+ServerMetaLabel.TextColor3 = Color3.fromRGB(205, 212, 224)
+ServerMetaLabel.TextSize = 12
+ServerMetaLabel.Parent = TopRow
+
+local function makeBar(yPos, bg, textColor)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -20, 0, 26)
+	f.Position = UDim2.fromOffset(10, yPos)
+	f.BackgroundColor3 = bg
+	f.BorderSizePixel = 0
+	f.Parent = MainFrame
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 4)
+	c.Parent = f
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -16, 1, 0)
+	lbl.Position = UDim2.fromOffset(8, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextColor3 = textColor
+	lbl.TextSize = 12
+	lbl.Parent = f
+	return lbl
+end
+
+local HpStatusLabel = makeBar(64, Color3.fromRGB(24, 27, 35), Color3.fromRGB(235, 240, 248))
+local HoldStatusLabel = makeBar(94, Color3.fromRGB(24, 27, 35), Color3.fromRGB(162, 148, 255))
+
+local IslandRow = Instance.new("Frame")
+IslandRow.Size = UDim2.new(1, -20, 0, 22)
+IslandRow.Position = UDim2.fromOffset(10, 126)
+IslandRow.BackgroundTransparency = 1
+IslandRow.Parent = MainFrame
+
+local IslandLabel = Instance.new("TextLabel")
+IslandLabel.Size = UDim2.new(0.65, 0, 1, 0)
+IslandLabel.BackgroundTransparency = 1
+IslandLabel.Font = Enum.Font.GothamBold
+IslandLabel.TextXAlignment = Enum.TextXAlignment.Left
+IslandLabel.Text = "ITEMS · ĐẢO: Chưa nổi"
+IslandLabel.TextColor3 = Color3.fromRGB(240, 138, 60)
+IslandLabel.TextSize = 12
+IslandLabel.Parent = IslandRow
+
+local AccountLabel = Instance.new("TextLabel")
+AccountLabel.Size = UDim2.new(0.35, 0, 1, 0)
+AccountLabel.Position = UDim2.new(0.65, 0, 0, 0)
+AccountLabel.BackgroundTransparency = 1
+AccountLabel.Font = Enum.Font.Code
+AccountLabel.TextXAlignment = Enum.TextXAlignment.Right
+AccountLabel.Text = ACCOUNT_NAME
+AccountLabel.TextColor3 = Color3.fromRGB(160, 170, 185)
+AccountLabel.TextSize = 11
+AccountLabel.Parent = IslandRow
+
+local function makeItemCard(x, y, w, h, nameText, barColor)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.fromOffset(w, h)
+	card.Position = UDim2.fromOffset(x, y)
+	card.BackgroundColor3 = Color3.fromRGB(22, 25, 33)
+	card.BorderSizePixel = 0
+	card.Parent = MainFrame
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 4)
+	c.Parent = card
+
+	local accent = Instance.new("Frame")
+	accent.Size = UDim2.new(0, 3, 1, -8)
+	accent.Position = UDim2.fromOffset(4, 4)
+	accent.BackgroundColor3 = barColor
+	accent.BorderSizePixel = 0
+	accent.Parent = card
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(0.62, 0, 1, 0)
+	nameLbl.Position = UDim2.fromOffset(12, 0)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.Gotham
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.Text = nameText
+	nameLbl.TextColor3 = Color3.fromRGB(220, 225, 235)
+	nameLbl.TextSize = 12
+	nameLbl.Parent = card
+
+	local valLbl = Instance.new("TextLabel")
+	valLbl.Size = UDim2.new(0.32, 0, 1, 0)
+	valLbl.Position = UDim2.new(0.65, 0, 0, 0)
+	valLbl.BackgroundTransparency = 1
+	valLbl.Font = Enum.Font.GothamBold
+	valLbl.TextXAlignment = Enum.TextXAlignment.Right
+	valLbl.Text = "x0"
+	valLbl.TextColor3 = barColor
+	valLbl.TextSize = 12
+	valLbl.Parent = card
+	return valLbl
+end
+
+local skFinVal = makeItemCard(10, 152, 180, 26, "SK Fin", Color3.fromRGB(246, 196, 69))
+local hydraTailVal = makeItemCard(200, 152, 180, 26, "Hydra Tail", Color3.fromRGB(64, 210, 165))
+local seaWraithVal = makeItemCard(10, 182, 180, 26, "Sea Wraith", Color3.fromRGB(245, 130, 55))
+local skBloodVal = makeItemCard(200, 182, 180, 26, "SK Blood", Color3.fromRGB(235, 95, 115))
+
+local function makeChestBox(x, titleText, borderColor)
+	local box = Instance.new("Frame")
+	box.Size = UDim2.fromOffset(180, 32)
+	box.Position = UDim2.fromOffset(x, 214)
+	box.BackgroundColor3 = Color3.fromRGB(16, 22, 26)
+	box.BorderSizePixel = 0
+	box.Parent = MainFrame
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 4)
+	c.Parent = box
+	local s = Instance.new("UIStroke")
+	s.Color = borderColor
+	s.Thickness = 1
+	s.Parent = box
+
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.new(0.6, 0, 1, 0)
+	t.Position = UDim2.fromOffset(10, 0)
+	t.BackgroundTransparency = 1
+	t.Font = Enum.Font.GothamBold
+	t.TextXAlignment = Enum.TextXAlignment.Left
+	t.Text = titleText
+	t.TextColor3 = borderColor
+	t.TextSize = 12
+	t.Parent = box
+
+	local v = Instance.new("TextLabel")
+	v.Size = UDim2.new(0.35, 0, 1, 0)
+	v.Position = UDim2.new(0.6, 0, 0, 0)
+	v.BackgroundTransparency = 1
+	v.Font = Enum.Font.GothamBold
+	v.Text = "x0"
+	v.TextColor3 = borderColor
+	v.TextSize = 12
+	v.Parent = box
+	return v
+end
+
+local chestHDVal = makeChestBox(10, "RƯƠNG HD", Color3.fromRGB(58, 200, 165))
+local chestSKVal = makeChestBox(200, "RƯƠNG SK", Color3.fromRGB(246, 196, 69))
+
+local Footer = Instance.new("Frame")
+Footer.Size = UDim2.new(1, -20, 0, 32)
+Footer.Position = UDim2.fromOffset(10, 254)
+Footer.BackgroundColor3 = Color3.fromRGB(20, 23, 30)
+Footer.BorderSizePixel = 0
+Footer.Parent = MainFrame
+local fc = Instance.new("UICorner")
+fc.CornerRadius = UDim.new(0, 4)
+fc.Parent = Footer
+
+local AutoHopText = Instance.new("TextLabel")
+AutoHopText.Size = UDim2.new(0.65, 0, 1, 0)
+AutoHopText.Position = UDim2.fromOffset(10, 0)
+AutoHopText.BackgroundTransparency = 1
+AutoHopText.Font = Enum.Font.GothamBold
+AutoHopText.TextXAlignment = Enum.TextXAlignment.Left
+AutoHopText.Text = "▪ AUTO HOP · Đang tắt"
+AutoHopText.TextColor3 = Color3.fromRGB(190, 198, 210)
+AutoHopText.TextSize = 11
+AutoHopText.Parent = Footer
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.fromOffset(100, 24)
+ToggleBtn.Position = UDim2.new(1, -106, 0.5, -12)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 62)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.Text = "● ĐANG TẮT"
+ToggleBtn.TextColor3 = Color3.fromRGB(220, 225, 235)
+ToggleBtn.TextSize = 11
+ToggleBtn.Parent = Footer
+local tc = Instance.new("UICorner")
+tc.CornerRadius = UDim.new(0, 4)
+tc.Parent = ToggleBtn
+
+local function refreshUI()
+	local shortJob = CURRENT_JOB_ID ~= "" and string.sub(CURRENT_JOB_ID, 1, 6) or "------"
+	local pCount = #Players:GetPlayers()
+	local pMax = Players.MaxPlayers or 12
+	local apiMark = apiConnected and "API✓" or "API✗"
+
+	PoseTimerLabel.Text = string.format("%s %s", uiState.bossTag, uiState.poseText)
+	ServerMetaLabel.Text = string.format("#%s · %d/%d · %s", shortJob, pCount, pMax, apiMark)
+	HpStatusLabel.Text = uiState.hpLine
+	HoldStatusLabel.Text = uiState.holdLine
+	IslandLabel.Text = "ITEMS · ĐẢO: " .. uiState.islandText
+
+	skFinVal.Text = "x" .. tostring(itemStats.skFin)
+	hydraTailVal.Text = "x" .. tostring(itemStats.hydraTail)
+	seaWraithVal.Text = "x" .. tostring(itemStats.seaWraith)
+	skBloodVal.Text = "x" .. tostring(itemStats.skBlood)
+	chestHDVal.Text = "x" .. tostring(itemStats.chestHD)
+	chestSKVal.Text = "x" .. tostring(itemStats.chestSK)
+
+	if isRunning then
+		AutoHopText.Text = "▪ AUTO HOP · Đang bật (nhấn để dừng)"
+		ToggleBtn.Text = "● ĐANG BẬT"
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(22, 130, 88)
+	else
+		AutoHopText.Text = "▪ AUTO HOP · Đang tắt"
+		ToggleBtn.Text = "● ĐANG TẮT"
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 60, 72)
+	end
+end
+
+ToggleBtn.MouseButton1Click:Connect(function()
+	isRunning = not isRunning
+	refreshUI()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if not gp and input.KeyCode == CONFIG.ToggleKey then
+		ScreenGui.Enabled = not ScreenGui.Enabled
+	end
+end)
+
+-- ===================== REPORT & ASSIGN API =====================
+local function reportCurrentServer()
+	if CURRENT_JOB_ID == "" then return end
+	local poseText, poseSec, isHydra = getPoseSeaInfo()
+	local boss = findActiveBoss()
+	local island = isIslandSpawned()
+
+	uiState.bossTag = isHydra and "[HD]" or "[SK]"
+	uiState.poseText = poseText
+	uiState.islandText = island and "Đã nổi" or "Chưa nổi"
+
+	if boss then
+		seenBossAlive = true
+		local hum = boss:FindFirstChildOfClass("Humanoid")
+		local pct = hum and hum.MaxHealth > 0 and math.floor((hum.Health / hum.MaxHealth) * 100) or 100
+		uiState.hpLine = string.format("HP %s: %d%% • LIVE", isHydra and "HD" or "SK", pct)
+	else
+		uiState.hpLine = "HP HD/SK: CHỜ BOSS • API SYNC"
+	end
+
+	apiRequest("POST", "/api/report", {
+		jobId = CURRENT_JOB_ID,
+		placeId = CURRENT_PLACE_ID,
+		poseText = poseText,
+		poseSec = poseSec,
+		isHydra = isHydra,
+		bossAlive = boss ~= nil,
+		islandSpawned = island,
+		players = #Players:GetPlayers(),
+		maxPlayers = Players.MaxPlayers or 12,
+		reporter = ACCOUNT_NAME,
+	})
+	refreshUI()
+end
+
+local function teleportToJob(placeId, jobId, reasonText)
+	if isTeleporting or not jobId or jobId == "" or jobId == CURRENT_JOB_ID then return end
+	isTeleporting = true
+	uiState.holdLine = reasonText or ("Đang vào SV #" .. string.sub(jobId, 1, 6))
+	refreshUI()
+
+	local ok, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(placeId > 0 and placeId or CURRENT_PLACE_ID, jobId, LocalPlayer)
+	end)
+	if not ok then
+		isTeleporting = false
+		uiState.holdLine = "Teleport lỗi: " .. tostring(err)
+		apiRequest("POST", "/api/release", {
+			jobId = jobId,
+			account = ACCOUNT_NAME,
+			reason = "teleport_fail",
+		})
+	end
+end
+
+local function hopRandomToScanPose()
+	local ok, remote = pcall(function()
+		return ReplicatedStorage:WaitForChild("Chest")
+			:WaitForChild("Assets")
+			:WaitForChild("Modules")
+			:WaitForChild("Network")
+			:WaitForChild("ClientNetwork")
+			:WaitForChild("GetServerLists")
+	end)
+	if not ok or not remote then return end
+
+	local fetchOk, servers = pcall(function()
+		return remote:InvokeServer(nil)
+	end)
+	if not fetchOk or type(servers) ~= "table" then return end
+
+	local now = os.time()
+	for _, srv in ipairs(servers) do
+		local jid = srv.JobId
+		local p = tonumber(srv.Players or srv.Playing or 0) or 0
+		local maxP = tonumber(srv.MaxPlayers or 12) or 12
+		if jid and jid ~= "" and jid ~= CURRENT_JOB_ID and p < maxP then
+			local exp = visitedScanJobs[jid]
+			if not exp or exp <= now then
+				visitedScanJobs[jid] = now + 300
+				teleportToJob(tonumber(srv.PlaceId or CURRENT_PLACE_ID), jid, "API trống -> Quét Pose #" .. string.sub(jid, 1, 6))
+				return
+			end
+		end
+	end
+end
+
+-- ===================== VÒNG LẶP CHÍNH =====================
+task.spawn(function()
+	while not isDestroyed do
+		reportCurrentServer()
+		task.wait(CONFIG.ReportInterval)
+	end
+end)
+
+task.spawn(function()
+	while not isDestroyed do
+		if isRunning and not isTeleporting then
+			local poseText, poseSec, isHydra = getPoseSeaInfo()
+			local boss = findActiveBoss()
+			local chests = getActiveChests()
+
+			if boss and doesModeMatch(isHydra) then
+				uiState.holdLine = "⚔️ Boss đang sống -> Giữ server!"
+				refreshUI()
+			elseif #chests > 0 and CONFIG.AutoCollectChest then
+				uiState.holdLine = string.format("🎁 Đang có %d rương -> Giữ server!", #chests)
+				refreshUI()
+			elseif seenBossAlive and not boss then
+				if not bossDiedAt then bossDiedAt = os.clock() end
+				local elapsed = os.clock() - bossDiedAt
+				if elapsed < CONFIG.PostBossLootDelay then
+					uiState.holdLine = string.format("⏳ Chờ nhặt rương: %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
+					refreshUI()
+				else
+					apiRequest("POST", "/api/release", {
+						jobId = CURRENT_JOB_ID,
+						account = ACCOUNT_NAME,
+						reason = "boss_dead",
+					})
+					seenBossAlive = false
+					bossDiedAt = nil
+				end
+			elseif poseSec and poseSec <= CONFIG.LeadSeconds and doesModeMatch(isHydra) then
+				uiState.holdLine = string.format("⏳ Giữ %s: %ds", isHydra and "HD" or "SK", poseSec)
+				refreshUI()
+			else
+				-- Hỏi API xem có server nào sắp ra boss được gán cho mình không
+				uiState.holdLine = "🔎 Đang hỏi API server sắp ra boss..."
+				refreshUI()
+
+				local query = string.format(
+					"/api/assign?account=%s&mode=%s&leadSec=%d&currentJobId=%s",
+					HttpService:UrlEncode(ACCOUNT_NAME),
+					HttpService:UrlEncode(CONFIG.BossMode),
+					CONFIG.LeadSeconds,
+					HttpService:UrlEncode(CURRENT_JOB_ID)
+				)
+				local res = apiRequest("GET", query, nil)
+				if res and res.assigned and res.jobId then
+					teleportToJob(
+						tonumber(res.placeId or CURRENT_PLACE_ID),
+						tostring(res.jobId),
+						string.format("🎯 API gán [%s] #%s (%ds)", tostring(res.bossType or "SK"), string.sub(res.jobId, 1, 6), tonumber(res.remainingSec or 0))
+					)
+				else
+					-- API chưa có server nào sắp ra boss -> nhảy đi quét nạp thêm dữ liệu cho API
+					hopRandomToScanPose()
+				end
+			end
+		end
+		task.wait(CONFIG.AssignCheckInterval)
+	end
+end)
+
+-- Vòng lặp Auto TP Chest (ChestReward)
+local seenChests = setmetatable({}, { __mode = "k" })
+task.spawn(function()
+	while not isDestroyed do
+		if CONFIG.AutoCollectChest and not isTeleporting then
+			local chests = getActiveChests()
+			local boss = findActiveBoss()
+			if #chests > 0 and not boss then
+				for _, chest in ipairs(chests) do
+					if isDestroyed or not CONFIG.AutoCollectChest or isTeleporting then break end
+					local ok = collectSingleChest(chest)
+					if ok and not seenChests[chest] then
+						seenChests[chest] = true
+						local cname = string.lower(tostring(chest:GetAttribute("Name") or chest.Name))
+						if string.find(cname, "hydra", 1, true) then
+							itemStats.chestHD = itemStats.chestHD + 1
+						else
+							itemStats.chestSK = itemStats.chestSK + 1
+						end
+						refreshUI()
+					end
+				end
+			end
+		end
+		task.wait(0.05)
+	end
+end)
+
+-- Vòng lặp Auto Đánh Boss (Chọn vũ khí theo stats + M1 + Skill Z/X/C/V/E)
+local skillIdx = 1
+local lastSkillTime = 0
+task.spawn(function()
+	while not isDestroyed do
+		if CONFIG.AutoAttackBoss and not isTeleporting and #getActiveChests() == 0 then
+			local boss = findActiveBoss()
+			local _, _, isHydra = getPoseSeaInfo()
+			if boss and doesModeMatch(isHydra) then
+				local char = LocalPlayer.Character
+				local hrp = char and char:FindFirstChild("HumanoidRootPart")
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				local bossPart = boss:FindFirstChild("HumanoidRootPart")
+					or boss.PrimaryPart
+					or boss:FindFirstChildWhichIsA("BasePart", true)
+
+				if hrp and hum and hum.Health > 0 and bossPart then
+					local bestTool = getBestWeaponByStats()
+					if bestTool and bestTool.Parent ~= char then
+						pcall(function() hum:EquipTool(bestTool) end)
+					end
+
+					local hoverPos = bossPart.Position + Vector3.new(0, 22, 0)
+					hrp.CFrame = CFrame.lookAt(hoverPos, bossPart.Position)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+
+					if bestTool and bestTool.Parent == char then
+						doNormalAttack(bestTool)
+					end
+					if os.clock() - lastSkillTime >= 0.15 then
+						lastSkillTime = os.clock()
+						for _ = 1, #SKILL_KEYS do
+							local key = SKILL_KEYS[skillIdx]
+							skillIdx = (skillIdx % #SKILL_KEYS) + 1
+							if CONFIG.SkillEnabled[key.Name] ~= false then
+								pressSkillKey(key)
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+		task.wait(0.08)
+	end
+end)
+
+refreshUI()
