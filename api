@@ -867,14 +867,33 @@ local function hopRandomToScanPose()
 end
 
 -- ===================== VÒNG LẶP CHÍNH =====================
+local initialReportDone = false
+
+-- Vừa chạy script là chờ tối đa 4s cho Pose load rồi gửi API ngay lập tức trước khi hop
 task.spawn(function()
+	local waitStart = os.clock()
+	while not isDestroyed and (os.clock() - waitStart) < 4 do
+		local _, poseSec = getPoseSeaInfo()
+		if poseSec ~= nil then
+			break
+		end
+		task.wait(0.2)
+	end
+	reportCurrentServer()
+	initialReportDone = true
+
 	while not isDestroyed do
-		reportCurrentServer()
 		task.wait(CONFIG.ReportInterval)
+		reportCurrentServer()
 	end
 end)
 
 task.spawn(function()
+	while not initialReportDone and not isDestroyed do
+		uiState.holdLine = "📡 Đang gửi thông tin Pose lên API..."
+		refreshUI()
+		task.wait(0.2)
+	end
 	while not isDestroyed do
 		if isTeleporting and (os.clock() - teleportStartedAt) > 12 then
 			isTeleporting = false
