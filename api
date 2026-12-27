@@ -25,7 +25,7 @@ local CONFIG = {
 	ApiBaseUrl = "https://polished-base-f2f2.phatkg1234567890.workers.dev/", -- Đổi thành URL VPS / Cloudflare của bạn
 	ApiKey = "",                          -- Điền nếu api_server.js có đặt API_KEY
 	BossMode = "BOTH",                    -- "SEAKING", "HYDRA", hoặc "BOTH"
-	LeadSeconds = 180,                    -- Chờ boss tối đa 3 phút (180 giây)
+	LeadSeconds = 60,                     -- Chờ boss tối đa 1 phút (60 giây)
 	ReportInterval = 15,                   -- Gửi thông tin PoseIsland lên API mỗi 3s
 	AssignCheckInterval = 2,              -- Hỏi API gán server mỗi 2s khi cần hop
 	AutoHop = true,                       -- Tự động bật Auto Hop khi chạy script
@@ -1053,14 +1053,15 @@ task.spawn(function()
 							firstChestLootedAt = os.clock()
 						end
 						if not seenChests[chest] then
-						seenChests[chest] = true
-						local cname = string.lower(tostring(chest:GetAttribute("Name") or chest.Name))
-						if string.find(cname, "hydra", 1, true) then
-							itemStats.chestHD = itemStats.chestHD + 1
-						else
-							itemStats.chestSK = itemStats.chestSK + 1
+							seenChests[chest] = true
+							local cname = string.lower(tostring(chest:GetAttribute("Name") or chest.Name))
+							if string.find(cname, "hydra", 1, true) then
+								itemStats.chestHD = itemStats.chestHD + 1
+							else
+								itemStats.chestSK = itemStats.chestSK + 1
+							end
+							refreshUI()
 						end
-						refreshUI()
 					end
 				end
 			end
