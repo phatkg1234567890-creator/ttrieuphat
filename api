@@ -29,7 +29,7 @@ local CONFIG = {
 	AutoAttackBoss = true,
 	AutoCollectChest = true,
 	SkillEnabled = { Z = true, X = true, C = true, V = true, E = true },
-	PostBossLootDelay = 10,               -- Nhặt rương xong 10s tự hop server tiếp theo
+	PostBossLootDelay = 15,               -- Quét/nhặt rương 15s rồi tự hop server tiếp theo
 	ToggleKey = Enum.KeyCode.RightShift,
 }
 
@@ -869,6 +869,29 @@ local function hopRandomToScanPose()
 end
 
 -- ===================== VÒNG LẶP CHÍNH =====================
+local function findNextServerAndHop(statusMsg)
+	uiState.holdLine = statusMsg or "🔎 Đang tìm server khác..."
+	refreshUI()
+
+	local query = string.format(
+		"/api/assign?account=%s&mode=%s&leadSec=%d&currentJobId=%s",
+		HttpService:UrlEncode(ACCOUNT_NAME),
+		HttpService:UrlEncode(CONFIG.BossMode),
+		CONFIG.LeadSeconds,
+		HttpService:UrlEncode(CURRENT_JOB_ID)
+	)
+	local res = apiRequest("GET", query, nil)
+	if res and res.assigned and res.jobId then
+		teleportToJob(
+			tonumber(res.placeId or CURRENT_PLACE_ID),
+			tostring(res.jobId),
+			string.format("🎯 API gán [%s] #%s (%ds)", tostring(res.bossType or "SK"), string.sub(res.jobId, 1, 6), tonumber(res.remainingSec or 0))
+		)
+	else
+		hopRandomToScanPose()
+	end
+end
+
 local initialReportDone = false
 
 -- Vừa chạy script là chờ tối đa 4s cho Pose load rồi gửi API ngay lập tức trước khi hop
@@ -915,23 +938,22 @@ task.spawn(function()
 				refreshUI()
 			elseif #chests > 0 and CONFIG.AutoCollectChest and not chestLootDone then
 				zeroPoseSince = nil
-				if firstChestLootedAt then
-					local elapsed = os.clock() - firstChestLootedAt
-					if elapsed >= CONFIG.PostBossLootDelay then
-						chestLootDone = true
-						seenBossAlive = false
-						bossDiedAt = nil
-						apiRequest("POST", "/api/release", {
-							jobId = CURRENT_JOB_ID,
-							account = ACCOUNT_NAME,
-							reason = "boss_dead",
-						})
-					else
-						uiState.holdLine = string.format("🎁 Đã nhặt rương -> Hop sau %ds", math.ceil(CONFIG.PostBossLootDelay - elapsed))
-						refreshUI()
-					end
+				if not firstChestLootedAt then
+					firstChestLootedAt = os.clock()
+				end
+				local elapsed = os.clock() - firstChestLootedAt
+				if elapsed >= CONFIG.PostBossLootDelay then
+					chestLootDone = true
+					seenBossAlive = false
+					bossDiedAt = nil
+					apiRequest("POST", "/api/release", {
+						jobId = CURRENT_JOB_ID,
+						account = ACCOUNT_NAME,
+						reason = "boss_dead",
+					})
+					findNextServerAndHop("🎁 Đã đủ 15s nhặt rương -> Hop server khác...")
 				else
-					uiState.holdLine = string.format("🎁 Đang có %d rương -> Đang nhặt...", #chests)
+					uiState.holdLine = string.format("🎁 Phát hiện %d rương -> Đang nhặt (%ds)", #chests, math.ceil(CONFIG.PostBossLootDelay - elapsed))
 					refreshUI()
 				end
 			elseif (seenBossAlive or firstChestLootedAt) and not boss and not chestLootDone then
@@ -954,6 +976,7 @@ task.spawn(function()
 					})
 					seenBossAlive = false
 					bossDiedAt = nil
+					findNextServerAndHop("🎁 Đã đủ 15s nhặt rương -> Hop server khác...")
 				end
 			else
 				local shouldHoldSoon = false
@@ -976,27 +999,7 @@ task.spawn(function()
 				end
 
 				if not shouldHoldSoon then
-					-- Không có boss (hoặc quá giờ chờ) -> hỏi API hoặc tự đổi server khác
-					uiState.holdLine = "🔎 Không có boss -> Tìm server khác..."
-					refreshUI()
-
-					local query = string.format(
-						"/api/assign?account=%s&mode=%s&leadSec=%d&currentJobId=%s",
-						HttpService:UrlEncode(ACCOUNT_NAME),
-						HttpService:UrlEncode(CONFIG.BossMode),
-						CONFIG.LeadSeconds,
-						HttpService:UrlEncode(CURRENT_JOB_ID)
-					)
-					local res = apiRequest("GET", query, nil)
-					if res and res.assigned and res.jobId then
-						teleportToJob(
-							tonumber(res.placeId or CURRENT_PLACE_ID),
-							tostring(res.jobId),
-							string.format("🎯 API gán [%s] #%s (%ds)", tostring(res.bossType or "SK"), string.sub(res.jobId, 1, 6), tonumber(res.remainingSec or 0))
-						)
-					else
-						hopRandomToScanPose()
-					end
+					findNextServerAndHop("🔎 Không có boss -> Tìm server khác...")
 				end
 			end
 		end
@@ -1080,6 +1083,44 @@ task.spawn(function()
 			end
 		end
 		task.wait(0.08)
+	end
+end)
+
+-- Tự động bấm Play / EnterTheGame khi mới vào server
+task.spawn(function()
+	if not CONFIG.AutoEnterGame then return end
+	local enterCooldown = 0
+	while not isDestroyed do
+		if LocalPlayer:FindFirstChild("DataLoaded") then
+			local pg = LocalPlayer:FindFirstChild("PlayerGui")
+			local loadingGui = pg and pg:FindFirstChild("LoadingScreen")
+			local playBtn = loadingGui and loadingGui:FindFirstChild("Play", true)
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+
+			local stillInMenu = (playBtn and playBtn:IsA("GuiObject") and playBtn.Visible)
+				or (hrp and hrp.Anchored)
+
+			if stillInMenu and os.clock() - enterCooldown >= 2 then
+				enterCooldown = os.clock()
+				if playBtn and typeof(firesignal) == "function" then
+					pcall(firesignal, playBtn.MouseButton1Click)
+				end
+				pcall(function()
+					local etc = ReplicatedStorage:FindFirstChild("Chest")
+						and ReplicatedStorage.Chest:FindFirstChild("Remotes")
+						and ReplicatedStorage.Chest.Remotes:FindFirstChild("Functions")
+						and ReplicatedStorage.Chest.Remotes.Functions:FindFirstChild("EtcFunction")
+					if etc then
+						etc:InvokeServer("EnterTheGame", {})
+					end
+				end)
+				if hrp and hrp.Anchored then
+					pcall(function() hrp.Anchored = false end)
+				end
+			end
+		end
+		task.wait(0.5)
 	end
 end)
 
