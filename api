@@ -104,9 +104,37 @@ local itemStats = {
 	chestSK = 0,
 }
 
+local LAST_SOURCE_FILE = "PoseApiHop_LastSource.json"
+
+local function loadCurrentServerSource()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return "THỦ CÔNG"
+	end
+	local ok, raw = pcall(function()
+		return isfile(LAST_SOURCE_FILE) and readfile(LAST_SOURCE_FILE) or nil
+	end)
+	if ok and type(raw) == "string" and raw ~= "" then
+		local decOk, data = pcall(function() return HttpService:JSONDecode(raw) end)
+		if decOk and type(data) == "table" and data.jobId == CURRENT_JOB_ID and type(data.source) == "string" then
+			return data.source
+		end
+	end
+	return "THỦ CÔNG"
+end
+
+local function saveNextServerSource(jobId, sourceTag)
+	if type(writefile) ~= "function" then return end
+	pcall(writefile, LAST_SOURCE_FILE, HttpService:JSONEncode({
+		jobId = tostring(jobId or ""),
+		source = tostring(sourceTag or "HOP"),
+		at = os.time(),
+	}))
+end
+
 local uiState = {
 	bossTag = "[SK]",
 	poseText = "--:--",
+	serverSource = loadCurrentServerSource(),
 	hpLine = "HP HD/SK: CHỜ BOSS • API SYNC",
 	holdLine = "⏳ Đang chờ bật Auto Hop...",
 	islandText = "Chưa nổi",
@@ -707,7 +735,7 @@ local function refreshUI()
 	local apiMark = apiConnected and "API✓" or "API✗"
 
 	PoseTimerLabel.Text = string.format("%s %s", uiState.bossTag, uiState.poseText)
-	ServerMetaLabel.Text = string.format("#%s · %d/%d · %s", shortJob, pCount, pMax, apiMark)
+	ServerMetaLabel.Text = string.format("#%s · %d/%d · [%s] · %s", shortJob, pCount, pMax, uiState.serverSource, apiMark)
 	HpStatusLabel.Text = uiState.hpLine
 	HoldStatusLabel.Text = uiState.holdLine
 	IslandLabel.Text = "ITEMS · ĐẢO: " .. uiState.islandText
@@ -776,13 +804,14 @@ local function reportCurrentServer()
 	refreshUI()
 end
 
-local function teleportToJob(placeId, jobId, reasonText)
+local function teleportToJob(placeId, jobId, reasonText, sourceTag)
 	if isTeleporting or not jobId or jobId == "" or jobId == CURRENT_JOB_ID then return end
 	isTeleporting = true
 	teleportStartedAt = os.clock()
 	lastTeleportJobId = jobId
 	visitedScanJobs[jobId] = os.time() + 300
 	saveVisitedScanJobs()
+	saveNextServerSource(jobId, sourceTag or "HOP")
 
 	uiState.holdLine = reasonText or ("Đang vào SV #" .. string.sub(jobId, 1, 6))
 	refreshUI()
@@ -882,7 +911,7 @@ local function fetchCandidateServers(preferPublicAsc)
 	return candidateServers
 end
 
-local function hopFromCandidates(candidateServers, labelPrefix)
+local function hopFromCandidates(candidateServers, labelPrefix, sourceTag)
 	local now = os.time()
 	for _, srv in ipairs(candidateServers) do
 		local jid = srv.jobId
@@ -891,7 +920,7 @@ local function hopFromCandidates(candidateServers, labelPrefix)
 			if not exp or exp <= now then
 				visitedScanJobs[jid] = now + 300
 				saveVisitedScanJobs()
-				teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers))
+				teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers), sourceTag)
 				return true
 			end
 		end
@@ -902,7 +931,7 @@ local function hopFromCandidates(candidateServers, labelPrefix)
 		if jid and jid ~= "" and jid ~= CURRENT_JOB_ID and srv.players < srv.maxPlayers then
 			visitedScanJobs[jid] = now + 300
 			saveVisitedScanJobs()
-			teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers))
+			teleportToJob(srv.placeId, jid, string.format("%s #%s (%d/%d)", labelPrefix, string.sub(jid, 1, 6), srv.players, srv.maxPlayers), sourceTag)
 			return true
 		end
 	end
@@ -911,7 +940,7 @@ end
 
 local function hopRandomToScanPose()
 	local candidates = fetchCandidateServers(false)
-	hopFromCandidates(candidates, "Không có boss -> Đổi SV")
+	hopFromCandidates(candidates, "Không có boss -> Đổi SV", "HOP")
 end
 
 local function hopToLeastPopulatedServer()
@@ -919,7 +948,7 @@ local function hopToLeastPopulatedServer()
 	table.sort(candidates, function(a, b)
 		return (a.players or 999) < (b.players or 999)
 	end)
-	if not hopFromCandidates(candidates, "🎁 Nhường slot -> SV ít người") then
+	if not hopFromCandidates(candidates, "🎁 Nhường slot -> SV ít người", "ÍT NGƯỜI") then
 		hopRandomToScanPose()
 	end
 end
@@ -941,7 +970,8 @@ local function findNextServerAndHop(statusMsg)
 		teleportToJob(
 			tonumber(res.placeId or CURRENT_PLACE_ID),
 			tostring(res.jobId),
-			string.format("🎯 API gán [%s] #%s (%ds)", tostring(res.bossType or "SK"), string.sub(res.jobId, 1, 6), tonumber(res.remainingSec or 0))
+			string.format("🎯 API gán [%s] #%s (%ds)", tostring(res.bossType or "SK"), string.sub(res.jobId, 1, 6), tonumber(res.remainingSec or 0)),
+			"API"
 		)
 	else
 		hopRandomToScanPose()
@@ -1063,7 +1093,8 @@ task.spawn(function()
 							teleportToJob(
 								tonumber(hRes.placeId or CURRENT_PLACE_ID),
 								tostring(hRes.jobId),
-								string.format("🐉 API có Hydra #%s (%ds) -> TP ngay!", string.sub(hRes.jobId, 1, 6), tonumber(hRes.remainingSec or 0))
+								string.format("🐉 API có Hydra #%s (%ds) -> TP ngay!", string.sub(hRes.jobId, 1, 6), tonumber(hRes.remainingSec or 0)),
+								"API"
 							)
 							shouldHoldSoon = true
 						end
